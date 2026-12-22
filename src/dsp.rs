@@ -386,6 +386,9 @@ impl Limiter {
 
 /// Largest denoiser latency the dry path can match (80 ms).
 pub const MAX_LATENCY: usize = FRAME * 8;
+/// Muted: silent frames the denoiser still gets beyond its own delay before it rests
+/// (overlapping windows, a late answer).
+const FLUSH_EXTRA: usize = 5;
 
 struct Delay {
     buf: Box<[f32; MAX_LATENCY]>,
@@ -437,6 +440,8 @@ fn energy(x: &[f32; FRAME]) -> f32 {
 /// Per-frame readings for the once-a-second report.
 #[derive(Clone, Copy, Default)]
 pub struct FrameInfo {
+    /// Muted: the levels below say nothing about the voice or the room.
+    pub muted: bool,
     pub gate_open: bool,
     pub agc_gain_db: f32,
     /// Largest limiter gain reduction in this frame, dB (0 = not limiting).
@@ -528,6 +533,8 @@ pub struct Chain {
     lim: Limiter,
     /// Echo removal (AEC3 + headphones reference), when on. See `echo.rs`.
     echo: Option<Box<crate::echo::EchoRef>>,
+    /// Echo removal is on but rests (see `rest_echo`).
+    echo_rests: bool,
     /// "App through mic": the picked app's sound, when on. See `appaudio.rs`.
     app: Option<crate::appaudio::AppMix>,
     app_buf: [f32; FRAME],
@@ -552,6 +559,10 @@ pub struct Chain {
     /// Output level for mute: 1 = live, 0 = muted.
     live: Ramp,
     strength: Ramp,
+    /// What goes into the denoiser: fades to silence when muted. See `process`, step 1c.
+    feed: Ramp,
+    /// Frames of pure silence the denoiser has been fed in a row.
+    silent_fed: usize,
     a: [f32; FRAME],
     b: [f32; FRAME],
     next_out: [f32; FRAME],
@@ -574,6 +585,7 @@ impl Chain {
             agc: Agc::new(),
             lim: Limiter::new(),
             echo: None,
+            echo_rests: false,
             app: None,
             app_buf: [0.0; FRAME],
             voice: [0.0; FRAME],
@@ -592,6 +604,8 @@ impl Chain {
             lim_amt: Ramp::new(on(p.limiter.load(Relaxed)), 10.0),
             live: Ramp::new(1.0 - on(p.muted.load(Relaxed)), 10.0),
             strength: Ramp::new(p.strength(), 50.0),
+            feed: Ramp::new(1.0, 10.0),
+            silent_fed: 0,
             a: [0.0; FRAME],
             b: [0.0; FRAME],
             next_out: [0.0; FRAME],
@@ -637,6 +651,14 @@ impl Chain {
         e: Option<Box<crate::echo::EchoRef>>,
     ) -> Option<Box<crate::echo::EchoRef>> {
         std::mem::replace(&mut self.echo, e)
+    }
+
+    /// Let echo removal rest while the user listens to themselves live. Their own voice
+    /// is then in the headphones a moment after they speak, and echo removal would take
+    /// the voice in the mic for an echo of it: measured on real speech, one voiced frame
+    /// in ten lost more than 3 dB. When it wakes it skips what it missed.
+    pub fn rest_echo(&mut self, rest: bool) {
+        self.echo_rests = rest;
     }
 
     pub fn echo(&self) -> Option<&crate::echo::EchoRef> {
@@ -716,18 +738,40 @@ impl Chain {
 
         // 1b. Echo removal: subtract what the headphones leaked into the mic, before the
         // denoiser (which then cleans whatever AEC3 leaves).
-        let e_pre = energy(&self.a);
-        if let Some(e) = self.echo.as_mut() {
+        // (Muted frames don't count in the per-stage readout: the energies stay 0.)
+        let muted = live == 0.0;
+        let e_pre = if muted { 0.0 } else { energy(&self.a) };
+        if let Some(e) = self.echo.as_mut().filter(|_| !self.echo_rests) {
             e.process(&mut self.a);
         }
-        let e_aec = energy(&self.a);
+        let e_aec = if muted { 0.0 } else { energy(&self.a) };
+
+        // 1c. Mute, first half: nothing said while muted ever enters a denoiser, so
+        // nothing of it can come out after unmuting, whatever the engine remembers.
+        // (The second half fades the output, step 5.) Echo removal above still hears the
+        // mic, so it stays in step with the headphones.
+        for x in &mut self.a {
+            *x *= self.feed.next(live);
+        }
+        self.silent_fed = if self.feed.value == 0.0 && self.switch.is_none() {
+            self.silent_fed.saturating_add(1)
+        } else {
+            0
+        };
 
         // 2. Denoise → self.b, mixed with the (delay-matched) dry signal by strength.
         for s in self.strength_buf.iter_mut() {
             *s = self.strength.next(strength);
         }
-        self.engine
-            .process(&self.a, &self.strength_buf, &mut self.b);
+        // Once the denoiser holds nothing but silence, it — nearly all of Smorzo's CPU —
+        // rests until you unmute.
+        let latency = self.engine.latency();
+        if latency > 0 && self.silent_fed > latency.div_ceil(FRAME) + FLUSH_EXTRA {
+            self.b.fill(0.0);
+        } else {
+            self.engine
+                .process(&self.a, &self.strength_buf, &mut self.b);
+        }
 
         // 2b. Engine switch in progress: the new engine runs on the same input; after
         // its warm-up, an equal-power crossfade (cos/sin) moves from old to new. Each
@@ -787,8 +831,8 @@ impl Chain {
 
         // 5. Mute, the app's sound ("App through mic"), then the limiter (last) and a
         // hard safety clamp to the valid range. Mute is a 10 ms fade after every voice
-        // stage, so they keep running (and stay settled) while muted and unmuting is
-        // instant and click-free. The app comes in after the gate and auto gain (so
+        // stage; all but the denoiser keep running while muted, and unmuting is
+        // click-free. The app comes in after the gate and auto gain (so
         // neither reacts to the music) and before the limiter (so voice + music can't
         // clip). It follows mute unless "Mute keeps the app playing" is on.
         let app_vol = if p.app.load(Relaxed) && self.app.is_some() {
@@ -831,6 +875,7 @@ impl Chain {
         }
 
         FrameInfo {
+            muted,
             gate_open: any_open,
             // Report the gain actually applied (0 dB while the AGC is off).
             agc_gain_db: if agc_on > 0.0 {
@@ -892,6 +937,99 @@ mod tests {
             .fold(0.0, f32::max);
         let sine_step = 0.3 * 2.0 * std::f32::consts::PI * 1000.0 / SR as f32;
         assert!(max_step <= sine_step * 1.6, "jump {max_step}");
+    }
+
+    /// Muted, the denoiser rests; unmuted, nothing said before is heard, and everything
+    /// said after comes out complete and in time.
+    #[test]
+    fn denoiser_rests_while_muted_and_wakes_clean() {
+        use crate::denoise::Denoiser;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        /// Delays by two frames and counts its calls.
+        struct Fake(std::collections::VecDeque<[f32; FRAME]>, Arc<AtomicUsize>);
+        impl Denoiser for Fake {
+            fn name(&self) -> &'static str {
+                "fake"
+            }
+            fn latency(&self) -> usize {
+                FRAME * 2
+            }
+            fn process(&mut self, x: &[f32; FRAME], y: &mut [f32; FRAME]) {
+                self.1.fetch_add(1, Relaxed);
+                self.0.push_back(*x);
+                *y = self.0.pop_front().unwrap();
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake = Fake([[0.0; FRAME]; 2].into(), Arc::clone(&calls));
+        let p = Params::new();
+        for flag in [&p.hpf, &p.eq, &p.gate, &p.agc, &p.limiter] {
+            flag.store(false, Relaxed);
+        }
+        let mut chain = Chain::new(EngineSlot::new(Box::new(fake)), &p);
+        // Mic: 0.2 before muting (frame 10), 0.5 while muted, 0.1 from unmuting (30).
+        let mut out = Vec::new();
+        for i in 0..40 {
+            p.muted.store((10..30).contains(&i), Relaxed);
+            let mic = match i {
+                0..10 => 0.2,
+                10..30 => 0.5,
+                _ => 0.1,
+            };
+            let mut y = [0.0; FRAME];
+            chain.process(&[mic; FRAME], &p, &mut y);
+            out.push(y);
+        }
+        // Frame 10 fades out; with it, 2 (delay) + 5 frames flush the engine; the other
+        // 13 rest.
+        assert_eq!(calls.load(Relaxed), 40 - 13);
+        let silent = |r: std::ops::Range<usize>| out[r].iter().flatten().all(|s| *s == 0.0);
+        assert!(
+            silent(11..32),
+            "old audio leaked, or not silent while muted"
+        );
+        assert!(
+            out[32..].iter().flatten().all(|s| *s <= 0.1 + 1e-6),
+            "audio from before the unmute was heard"
+        );
+        assert!(out[33].iter().all(|s| (*s - 0.1).abs() < 1e-6));
+    }
+
+    /// The same promise while the engine is being switched: muted speech never reaches
+    /// either engine.
+    #[test]
+    fn muted_speech_never_leaks_through_an_engine_switch() {
+        for switch_at in [5, 12, 20, 28] {
+            let p = Params::new();
+            for flag in [&p.hpf, &p.eq, &p.gate, &p.agc, &p.limiter] {
+                flag.store(false, Relaxed);
+            }
+            let slot = || EngineSlot::new(Box::new(crate::denoise::Rnnoise::new()));
+            let mut chain = Chain::new(slot(), &p);
+            let loud = sine(440.0, 0.5, FRAME * 60);
+            for (i, f) in loud.as_chunks::<FRAME>().0.iter().enumerate() {
+                p.muted.store((10..30).contains(&i), Relaxed);
+                if i == switch_at {
+                    assert!(chain.switch_to(slot()).is_none());
+                }
+                // Only speaks while muted.
+                let x = if (10..30).contains(&i) {
+                    *f
+                } else {
+                    [0.0; FRAME]
+                };
+                let mut y = [0.0; FRAME];
+                chain.process(&x, &p, &mut y);
+                if i >= 11 {
+                    let peak = y.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                    assert!(
+                        peak < 1e-3,
+                        "switch at {switch_at}: frame {i} leaked {peak}"
+                    );
+                }
+            }
+        }
     }
 
     /// Runs `frames` of silent mic with an app playing a 0.5 sine through the mix.

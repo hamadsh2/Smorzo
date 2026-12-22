@@ -24,7 +24,7 @@
 
 use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
-use sonora::config::{EchoCanceller, EchoCanceller3Config};
+use sonora::config::{EchoCanceller, EchoCanceller3Config, MaxProcessingRate, Pipeline};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::denoise::FRAME;
@@ -57,6 +57,16 @@ const MAX_FRAMES: usize = 8;
 /// ×16. Measured in a double-talk test (speech-like voice over a 25 ms leak with reverb):
 /// voice loss 4.5 → 0.9 dB at −30 dB leak and 6.7 → 1.6 dB at −20 dB, for 19.1 → 15.4 dB
 /// and 29.4 → 27.8 dB of echo removed. The denoiser after it cleans most of what's left.
+///
+/// (Those numbers are from before `default_gain` below.)
+///
+/// Until AEC3 has learned the real path it guesses how loud the leak is. Its default
+/// guess is a speakerphone's: as loud as what plays. With headphones that hardly leak
+/// there is nothing to learn from, so whenever a friend talked the suppressor took the
+/// user's own voice for echo: on recorded speech, 29% of voice frames lost over 3 dB in
+/// this stage alone. With `default_gain` 0.03 (−30 dB), which is what headphones do, it is
+/// 3%. Once the path is learned (about 3 s) as much echo is removed as before; in the
+/// first seconds a little less, since the suppressor no longer steps in on a guess.
 pub fn gentle_config() -> EchoCanceller3Config {
     let mut c = EchoCanceller3Config::default();
     for t in [
@@ -70,6 +80,7 @@ pub fn gentle_config() -> EchoCanceller3Config {
         }
     }
     c.suppressor.high_bands_suppression.enr_threshold *= 1000.0;
+    c.ep_strength.default_gain = 0.03;
     c
 }
 
@@ -129,7 +140,15 @@ impl EchoRef {
         let ref_frame = rate as usize / 100;
         let apm = AudioProcessing::builder()
             .config(Config {
+                // Keeps AEC3's own steep high-pass (its default, below about 100 Hz): mains
+                // hum louder than the leak hides from AEC3 that it is succeeding, and it
+                // stops subtracting. The chain's gentler 80 Hz filter isn't enough.
                 echo_canceller: Some(EchoCanceller::default()),
+                // The default, 32 kHz, cuts everything above 16 kHz out of the voice.
+                pipeline: Pipeline {
+                    maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
+                    ..Default::default()
+                },
                 ..Default::default()
             })
             .capture_config(StreamConfig::new(SAMPLE_RATE, 1))
@@ -293,6 +312,74 @@ mod tests {
         assert!(loss.abs() < 1.0, "voice changed by {loss:.1} dB");
         // This leak is very loud (-14 dB); the default suppressor lost 14.4 dB here.
         assert!(worst < 7.0, "a 100 ms stretch of voice lost {worst:.1} dB");
+    }
+
+    /// Headphones that don't leak at all: a friend talking must not turn the user down.
+    #[test]
+    fn keeps_the_voice_when_nothing_leaks() {
+        let (prod, cons) = HeapRb::<f32>::new(ring_capacity(48_000)).split();
+        let mut tap = LoopbackTap::new(prod, 1);
+        let mut aec = EchoRef::new(cons, 48_000).expect("rate");
+        let voice: Vec<f32> = far_end(48_000 * 6, 48_000, 99);
+        // Louder than the voice, and loudest in its pauses, as in a conversation.
+        let friend: Vec<f32> = far_end(48_000 * 6 + 8_000, 48_000, 7)[8_000..]
+            .iter()
+            .map(|x| (x * 3.0).clamp(-1.0, 1.0))
+            .collect();
+        let mut out = voice.clone();
+        for (o, f) in out
+            .as_chunks_mut::<FRAME>()
+            .0
+            .iter_mut()
+            .zip(friend.as_chunks::<FRAME>().0)
+        {
+            tap.push(f);
+            aec.process(o);
+        }
+        // AEC3 delays the mic by 432 samples. Compare every 10 ms that holds voice.
+        let loud = rms(&voice) * 0.3;
+        let lost: Vec<bool> = (4_800..voice.len() - 2 * FRAME)
+            .step_by(FRAME)
+            .map(|i| {
+                (
+                    rms(&voice[i..i + FRAME]),
+                    rms(&out[i + 432..i + 432 + FRAME]),
+                )
+            })
+            .filter(|(v, _)| *v > loud)
+            .map(|(v, o)| o < v * 0.7)
+            .collect();
+        let share = 100 * lost.iter().filter(|l| **l).count() / lost.len();
+        eprintln!("nothing leaking: {share}% of the voice lost more than 3 dB");
+        assert!(share <= 5, "{share}% of the voice lost more than 3 dB");
+    }
+
+    /// Mains hum in the mic, louder than the leak, must not stop echo removal.
+    #[test]
+    fn removes_a_leak_despite_hum() {
+        let hum = |i: usize| 0.05 * (i as f32 * std::f32::consts::TAU * 50.0 / 48_000.0).sin();
+        let (mic, out) = run_leak(48_000, 15, hum);
+        let r = 12 * 48_000..15 * 48_000;
+        let leak: Vec<f32> = r.clone().map(|i| mic[i] - hum(i)).collect();
+        let removed = 20.0 * (rms(&leak) / rms(&out[r])).log10();
+        eprintln!("with hum: {removed:.1} dB removed");
+        assert!(removed > 20.0, "only {removed:.1} dB removed");
+    }
+
+    /// The top of the voice (above 16 kHz) comes through too.
+    #[test]
+    fn keeps_the_highest_frequencies() {
+        let (_prod, cons) = HeapRb::<f32>::new(ring_capacity(48_000)).split();
+        let mut aec = EchoRef::new(cons, 48_000).expect("rate");
+        let tone: Vec<f32> = (0..48_000)
+            .map(|i| 0.1 * (i as f32 * std::f32::consts::TAU * 18_000.0 / 48_000.0).sin())
+            .collect();
+        let mut out = tone.clone();
+        for c in out.as_chunks_mut::<FRAME>().0 {
+            aec.process(c);
+        }
+        let change = 20.0 * (rms(&out[24_000..]) / rms(&tone[24_000..])).log10();
+        assert!(change.abs() < 1.0, "18 kHz changed by {change:.1} dB");
     }
 
     #[test]

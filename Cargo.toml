@@ -19,6 +19,9 @@ nnnoiseless = { version = "0.5.2", default-features = false }
 deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model"] }
 # Must match the ndarray version deep_filter uses (its audio arrays are this type).
 ndarray = "0.15.6"
+# Runs the DPDFNet-2 model ("Max isolation", `src/dpdf.rs`). This is the exact version
+# deep_filter already builds, so it adds no new code to the exe.
+tract-onnx = "=0.21.4"
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 tray-icon = "0.26.1"
@@ -90,3 +93,66 @@ opt-level = "z"
 lto = true
 strip = true
 codegen-units = 1
+
+# The code that runs 100 times a second (denoisers, echo removal, FFTs, our own DSP) is
+# built for speed; everything else stays small. Measured 2026-12-22 per 10 ms frame:
+# RNNoise 0.31 → 0.10 ms, DeepFilterNet 0.81 → 0.69 ms, echo removal 0.11 → 0.09 ms.
+[profile.release.package.nnnoiseless]
+opt-level = 3
+
+[profile.release.package.deep_filter]
+opt-level = 3
+
+[profile.release.package.tract-core]
+opt-level = 3
+
+[profile.release.package.tract-data]
+opt-level = 3
+
+[profile.release.package.tract-hir]
+opt-level = 3
+
+[profile.release.package.tract-linalg]
+opt-level = 3
+
+[profile.release.package.tract-nnef]
+opt-level = 3
+
+[profile.release.package.tract-onnx]
+opt-level = 3
+
+[profile.release.package.tract-onnx-opl]
+opt-level = 3
+
+[profile.release.package.tract-pulse]
+opt-level = 3
+
+[profile.release.package.tract-pulse-opl]
+opt-level = 3
+
+[profile.release.package.sonora]
+opt-level = 3
+
+[profile.release.package.sonora-aec3]
+opt-level = 3
+
+[profile.release.package.sonora-common-audio]
+opt-level = 3
+
+[profile.release.package.sonora-fft]
+opt-level = 3
+
+[profile.release.package.sonora-simd]
+opt-level = 3
+
+[profile.release.package.rustfft]
+opt-level = 3
+
+[profile.release.package.realfft]
+opt-level = 3
+
+[profile.release.package.ndarray]
+opt-level = 3
+
+[profile.release.package.smorzo]
+opt-level = 3

@@ -53,6 +53,7 @@ pub fn engine_code(name: &str) -> u8 {
         "rnnoise" => 1,
         "deepfilternet" => 2,
         "off" => 3,
+        "dpdfnet" => 4,
         _ => 0,
     }
 }
@@ -81,7 +82,10 @@ enum WorkerMsg {
     /// "Hear yourself": copy the final output (what CABLE Input gets) into this ring
     /// until it is full, then hand it back on `recorded`.
     Record(HeapProd<f32>),
-    /// Stop recording early; the ring comes back on `recorded`.
+    /// "Hear yourself", live: copy the voice into this ring as it comes, dropping what
+    /// doesn't fit, until stopped. Echo removal rests meanwhile (see `Chain::rest_echo`).
+    Listen(HeapProd<f32>),
+    /// Stop recording or listening; the ring comes back on `recorded`.
     StopRecord,
     /// Start (Some) or stop (None) echo removal; the old one comes back on
     /// `retired_echo`.
@@ -152,7 +156,8 @@ impl Worker {
                 let give_back = |slot: EngineSlot| {
                     let _ = ret_tx.send(slot);
                 };
-                let mut rec: Option<HeapProd<f32>> = None;
+                // The ring being filled, and whether it is for live listening.
+                let mut rec: Option<(HeapProd<f32>, bool)> = None;
                 let give_back_rec = |r: HeapProd<f32>| {
                     let _ = rec_tx.send(r);
                 };
@@ -185,14 +190,18 @@ impl Worker {
                             }
                             continue; // check for more messages before sleeping
                         }
-                        Ok(WorkerMsg::Record(r)) => {
-                            if let Some(old) = rec.replace(r) {
-                                give_back_rec(old);
-                            }
-                            continue;
-                        }
-                        Ok(WorkerMsg::StopRecord) => {
-                            if let Some(old) = rec.take() {
+                        Ok(
+                            m @ (WorkerMsg::Record(_)
+                            | WorkerMsg::Listen(_)
+                            | WorkerMsg::StopRecord),
+                        ) => {
+                            let new = match m {
+                                WorkerMsg::Record(r) => Some((r, false)),
+                                WorkerMsg::Listen(r) => Some((r, true)),
+                                _ => None,
+                            };
+                            chain.rest_echo(new.as_ref().is_some_and(|(_, live)| *live));
+                            if let Some((old, _)) = std::mem::replace(&mut rec, new) {
                                 give_back_rec(old);
                             }
                             continue;
@@ -237,10 +246,22 @@ impl Worker {
                             // A copy for "Hear yourself": your voice only, never the
                             // app mixed in (the ring was allocated on the main thread;
                             // pushing into it only copies).
-                            if let Some(r) = rec.as_mut() {
-                                r.push_slice(chain.voice());
-                                if r.is_full()
-                                    && let Some(full) = rec.take()
+                            // Muting ends live listening, however short the mute: handing
+                            // the ring back gets it dropped, and the playing side ends on that.
+                            if info.muted && rec.as_ref().is_some_and(|(_, live)| *live) {
+                                chain.rest_echo(false);
+                                if let Some((r, _)) = rec.take() {
+                                    give_back_rec(r);
+                                }
+                            }
+                            if let Some((r, live)) = rec.as_mut() {
+                                // Live, a whole frame or nothing: never splice half of one.
+                                if !*live || r.vacant_len() >= FRAME {
+                                    r.push_slice(chain.voice());
+                                }
+                                if !*live
+                                    && r.is_full()
+                                    && let Some((full, _)) = rec.take()
                                 {
                                     give_back_rec(full);
                                 }
@@ -304,6 +325,16 @@ impl Worker {
         Ok(())
     }
 
+    /// Start copying the voice into `ring` live (see `WorkerMsg::Listen`).
+    pub fn listen(&self, ring: HeapProd<f32>) -> Result<(), String> {
+        self.tx
+            .send(WorkerMsg::Listen(ring))
+            .map_err(|_| "denoise thread is not running".to_string())?;
+        self.thread.thread().unpark();
+        Ok(())
+    }
+
+    /// Stop recording or listening.
     pub fn stop_recording(&self) {
         let _ = self.tx.send(WorkerMsg::StopRecord);
         self.thread.thread().unpark();
@@ -384,7 +415,7 @@ fn pick_config(
 
 /// Errors cpal reports that don't mean the stream is dead. `DeviceChanged` is *not*
 /// here: it would mean the stream was rerouted to another device, so we stop instead.
-fn is_recoverable(kind: ErrorKind) -> bool {
+pub(crate) fn is_recoverable(kind: ErrorKind) -> bool {
     matches!(kind, ErrorKind::Xrun | ErrorKind::RealtimeDenied)
 }
 

@@ -44,10 +44,9 @@ Repo: github.com/hamadsh2/Smorzo (public). License: GPL-3.0-only.
 ## Audio isolation rules (STRICT — never violate)
 - The app streams on exactly **two devices**: the selected input mic and the selected
   output (VB-Cable "CABLE Input"). Nothing else — except the clip-playback,
-  echo-reference and app-audio exceptions below.
-- Never open a *live* stream on the user's headphones, speakers, or DAC. No live
-  monitoring / "listen to yourself while talking" of any kind (it doubles your voice in
-  screen shares and recordings).
+  live-listening, echo-reference and app-audio exceptions below.
+- Never open a *live* stream on the user's headphones, speakers, or DAC (it doubles your
+  voice in screen shares and recordings), except the live-listening exception below.
 - **Clip-playback exception ("Hear yourself", user-approved 2026-11-13):** Smorzo may play
   back a short clip of the *cleaned* voice that was recorded into memory, only when the
   user clicks Play, once, then close the stream at once. Never while recording, never
@@ -55,6 +54,14 @@ Repo: github.com/hamadsh2/Smorzo (public). License: GPL-3.0-only.
   selected Smorzo output. The device is the Windows default playback device, resolved to
   its endpoint ID at the moment of the click; shared mode; no setting is changed. The clip
   is never written to disk.
+- **Live-listening exception ("Hear live", user-approved 2026-12-22):** a temporary test
+  mode. On a click, Smorzo may play the *cleaned* voice (never the mixed-in app) live, for
+  30 seconds at most, on the same device and under the same limits as clip playback. It
+  ends by itself after 30 s (counted in the audio callback), and on Stop, mute, hiding the
+  window, a lost mic, or a feedback howl. The window says that screen-share viewers hear
+  it too. Never on by itself, never remembered, never at the same time as recording or
+  clip playback. Echo removal rests meanwhile (it would take the user's own voice in the
+  headphones for echo).
 - **Echo-reference exception ("Echo removal", user-approved 2026-11-14):** for open-back
   headphones, Smorzo may open a **read-only WASAPI loopback capture** of the headphones
   device the user explicitly picked for echo removal (matched by its endpoint ID), shared
@@ -90,10 +97,10 @@ Repo: github.com/hamadsh2/Smorzo (public). License: GPL-3.0-only.
 - Implementation consequences:
   - Open streams only on devices the user explicitly selected (matched by name/ID).
     Never call `default_output_device()` to obtain a device to open a stream on —
-    except to resolve the clip-playback device above (then opened by its exact ID).
+    except to resolve the clip-playback / live-listening device above (then opened by its exact ID).
     Reading the default device *only to compare* (for the warning above) is allowed.
   - Enumerating devices is fine; opening a stream is not, except on the two chosen ones,
-    the clip-playback exception, the echo-reference loopback capture, and the
+    the clip-playback and live-listening exceptions, the echo-reference loopback capture, and the
     app-audio process-loopback capture.
   - If the selected output is missing, stop output and report — never fall back to
     another device.
@@ -108,6 +115,9 @@ Only these crates without asking:
   echo canceller is enabled; user-approved 2026-11-14)
 - Denoise: `nnnoiseless` (RNNoise port), DeepFilterNet Rust implementation (`deep_filter`
   / libDF — license and model terms must be verified before bundling)
+- Max engine: `tract-onnx` =0.21.4 (MIT/Apache-2.0; the same version `deep_filter` already
+  builds; user-approved 2026-12-22) reads the weights of the bundled DPDFNet-2 48 kHz
+  model (`assets/models/`, Ceva, Apache-2.0) and runs the original in the tests
 - UI: `gpui`, `gpui-component`, `global-hotkey`, `tray-icon`
 - Settings: `directories`, `serde`, `toml`
 - Updates: `self_update`
@@ -121,6 +131,8 @@ lto = true
 strip = true
 codegen-units = 1
 ```
+Plus `opt-level = 3` for the audio packages only (`[profile.release.package.*]`; user-approved
+2026-12-22): denoisers, tract, sonora, FFTs, `smorzo` itself.
 
 ## Audio engine
 - Dedicated audio thread(s), fully independent of the UI. UI talks to the engine via
@@ -157,15 +169,23 @@ codegen-units = 1
 - **nnnoiseless (RNNoise)** — default, labeled "Light — for gaming".
 - **DeepFilterNet** — labeled "High quality — for recording & calls". Lazy-load only
   when selected; drop it from memory when switching away.
+- **DPDFNet-2** — "Max — for loud rooms and keyboards" (user-approved 2026-12-22, `src/dpdf.rs`): same
+  thread, proxy and lazy loading as DeepFilterNet (`src/dfn.rs`). The network is written
+  out by hand (`src/nn.rs`) for speed; a test checks it against tract running the original
+  file. 50 ms model latency.
 - **Off** — passthrough for before/after comparison.
 - Strength slider = wet/dry mix.
+- While muted, the denoiser is fed silence (so nothing said while muted can ever come out
+  later), and once flushed it rests: it isn't run until you unmute.
 - Runtime switching must not glitch: 20–50 ms crossfade plus buffer reset.
 - Use frame-size adapters where engine frame sizes differ from 480.
 
 ## UI behavior (not visual design — see `smorzo-design` skill for that)
 - GPUI + gpui-component, English only.
-- Compact single window: engine selector, strength slider, input/output level meters,
-  device pickers (input mic + output VB-Cable), chain-stage toggles, live CPU/latency.
+- Compact single window with its own title bar (`src/ui/titlebar.rs`). Main page: live wave
+  (`src/ui/wave.rs`: mic vs. what others hear), Mute, Hear live, Record, engine tiles, strength,
+  App through mic, headphone echo, live CPU/delay/memory. Settings tabs: Devices, Voice
+  (chain stages), General (theme, shortcut, updates, About).
 - Global mute hotkey (`global-hotkey`), configurable, with a subtle on-screen state.
 - Closing the window hides it to the tray (`tray-icon`) without stopping audio; "Open"
   in the tray shows it again. (Phase 3a, user-approved: GPUI quits when its last window

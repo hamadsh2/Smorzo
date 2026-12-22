@@ -18,6 +18,13 @@ pub const MARK: &str = "icon/smorzo-mark.svg";
 pub const MIC: &str = "icons/mic.svg";
 pub const PLUG: &str = "icons/plug.svg";
 pub const HEADPHONES: &str = "icons/headphones.svg";
+pub const SETTINGS: &str = "icons/settings.svg";
+pub const MIC_OFF: &str = "icons/mic-off.svg";
+pub const MINUS: &str = "icons/minus.svg";
+pub const CLOSE: &str = "icons/x.svg";
+pub const MUSIC: &str = "icons/music.svg";
+pub const LISTEN: &str = "icons/audio-lines.svg";
+pub const RECORD: &str = "icons/record.svg";
 pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
 pub const CHEVRON_LEFT: &str = "icons/chevron-left.svg";
 pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
@@ -32,6 +39,13 @@ pub const FONTS: [&[u8]; 3] = [
 const FILES: &[(&str, &[u8])] = &[
     (MARK, include_bytes!("../../assets/icon/smorzo-mark.svg")),
     (MIC, include_bytes!("../../assets/icons/mic.svg")),
+    (SETTINGS, include_bytes!("../../assets/icons/settings.svg")),
+    (MIC_OFF, include_bytes!("../../assets/icons/mic-off.svg")),
+    (MINUS, include_bytes!("../../assets/icons/minus.svg")),
+    (CLOSE, include_bytes!("../../assets/icons/x.svg")),
+    (MUSIC, include_bytes!("../../assets/icons/music.svg")),
+    (LISTEN, include_bytes!("../../assets/icons/audio-lines.svg")),
+    (RECORD, include_bytes!("../../assets/icons/record.svg")),
     (PLUG, include_bytes!("../../assets/icons/plug.svg")),
     (
         HEADPHONES,

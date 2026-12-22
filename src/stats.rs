@@ -207,7 +207,7 @@ impl Stats {
             }
             self.loud_frames.fetch_add(1, Relaxed);
         }
-        if self.tuning.load(Relaxed) {
+        if self.tuning.load(Relaxed) && !info.muted {
             self.tune_level[tune_bin(info.level_db)].fetch_add(1, Relaxed);
             let min = f32::from_bits(self.tune_voice_min_db.load(Relaxed));
             if info.level_db >= min {

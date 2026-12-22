@@ -233,6 +233,7 @@ pub fn match_title_bars() {
 pub const CAPTION: f32 = 11.0;
 pub const LABEL: f32 = 12.0;
 pub const BODY: f32 = 13.0;
+pub const TITLE: f32 = 15.0;
 pub const HEADING: f32 = 18.0;
 
 // Spacing scale (px): 4 / 8 / 12 / 16 / 24 / 32 only.
@@ -304,6 +305,12 @@ pub fn apply(cx: &mut App) {
     k.slider_bar = c(ACCENT);
     k.slider_thumb = c(TEXT_PRIMARY);
     k.switch = c(BORDER);
+    // The knob: the lightest color of the theme, on or off.
+    k.switch_thumb = c(if current().palette().dark {
+        TEXT_PRIMARY
+    } else {
+        SURFACE
+    });
     k.warning = c(WARNING);
     k.window_border = c(BORDER);
     k.title_bar = c(BG);

@@ -50,7 +50,7 @@ pub struct Settings {
     pub app_volume: f32,
     /// Mute leaves the app playing.
     pub app_mute_keep: bool,
-    /// "rnnoise", "deepfilternet" or "off".
+    /// "rnnoise", "deepfilternet", "dpdfnet" or "off".
     pub engine: String,
     /// 0..=1.
     pub strength: f32,

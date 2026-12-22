@@ -21,7 +21,7 @@ Smorzo — just your voice.
 
 USAGE:
   smorzo --list
-  smorzo --input \"<mic name>\" [--output \"<VB-Cable name>\"] [--engine rnnoise|dfn|off] [--seconds N] [--quiet]
+  smorzo --input \"<mic name>\" [--output \"<VB-Cable name>\"] [--engine rnnoise|dfn|max|off] [--seconds N] [--quiet]
 
 OPTIONS:
   --list            Show microphones and VB-Cable outputs, then exit
@@ -59,6 +59,8 @@ Commands (type, then Enter):
   tune apply         use the suggested gate threshold and auto-gain limit
   record             record 5 s of your cleaned voice (into memory only)
   play               play that clip once on your Windows playback device
+  listen             hear yourself live for 30 s (screen-share viewers hear it too)
+  listen off         stop
   hide on|off        hide your voice from screen shares (exclusive CABLE Input)
   echo on|off        remove headphone echo (needs --headphones)
   apps               list apps playing sound (for \"app\")
@@ -86,6 +88,8 @@ enum Cmd {
     TuneApply,
     Record,
     Play,
+    /// Hear yourself live (30 s at most).
+    Listen(bool),
     /// "Hide my voice from screen shares": exclusive CABLE Input on/off (reopens streams).
     Hide(bool),
     /// List apps playing sound.
@@ -110,7 +114,7 @@ fn handle_command(line: &str, p: &Params) -> Cmd {
         ["report", v @ ("on" | "off")] => return Cmd::Report(*v == "on"),
         ["engine", v] => match EngineKind::parse(v) {
             Some(k) => return Cmd::Engine(k),
-            None => println!("> use: engine rnnoise|dfn|off"),
+            None => println!("> use: engine rnnoise|dfn|max|off"),
         },
         [] | ["help" | "?"] => println!("{COMMANDS}"),
         ["status"] => return Cmd::ShowStatus,
@@ -118,6 +122,8 @@ fn handle_command(line: &str, p: &Params) -> Cmd {
         ["tune", "apply"] => return Cmd::TuneApply,
         ["record"] => return Cmd::Record,
         ["play"] => return Cmd::Play,
+        ["listen"] => return Cmd::Listen(true),
+        ["listen", "off"] => return Cmd::Listen(false),
         ["echo", v] => toggle("echo", &p.echo, v),
         ["apps"] => return Cmd::Apps,
         ["app", v @ ("on" | "off")] => toggle("app", &p.app, v),
@@ -249,7 +255,7 @@ fn parse_args() -> Result<Args, String> {
             "--engine" => {
                 let v = value()?;
                 a.engine = EngineKind::parse(&v)
-                    .ok_or_else(|| format!("unknown engine \"{v}\" (rnnoise, dfn, off)"))?;
+                    .ok_or_else(|| format!("unknown engine \"{v}\" (rnnoise, dfn, max, off)"))?;
             }
             "--seconds" => {
                 a.seconds = Some(value()?.parse().map_err(|_| "--seconds needs a number")?)
@@ -298,8 +304,8 @@ fn run() -> Result<(), String> {
         return Err("choose a microphone with --input \"<name>\"".into());
     };
 
-    if args.engine == EngineKind::Dfn {
-        println!("> loading DeepFilterNet…");
+    if matches!(args.engine, EngineKind::Dfn | EngineKind::Max) {
+        println!("> loading the model…");
     }
     let params = Arc::new(Params::new());
     let mut ctl = Controller::new(input_query, args.output.as_deref(), args.engine, params)?;
@@ -378,7 +384,7 @@ fn run() -> Result<(), String> {
         // Handle typed commands for up to one second, then report.
         // While recording or playing, come back every 50 ms so the playback stream is
         // closed as soon as the clip ends.
-        let wait = if matches!(ctl.hear(), Hear::Recording | Hear::Playing) {
+        let wait = if matches!(ctl.hear(), Hear::Recording | Hear::Playing | Hear::Live) {
             Duration::from_millis(50)
         } else {
             Duration::from_secs(1)
@@ -463,6 +469,21 @@ fn run() -> Result<(), String> {
                     }
                     continue;
                 }
+                Cmd::Listen(on) => {
+                    if !on {
+                        ctl.stop_hear();
+                        println!("> stopped");
+                        continue;
+                    }
+                    match ctl.listen() {
+                        Ok(()) => println!(
+                            "> you hear yourself live for 30 s (so do screen-share viewers) — \
+                             \"listen off\" to stop"
+                        ),
+                        Err(e) => println!("> {e}"),
+                    }
+                    continue;
+                }
                 Cmd::Hide(on) => {
                     ctl.params.hide_from_share.store(on, Relaxed);
                     ctl.reopen();
@@ -496,8 +517,8 @@ fn run() -> Result<(), String> {
                     continue;
                 }
                 Cmd::Engine(k) => {
-                    if k == EngineKind::Dfn && ctl.engine_kind() != k {
-                        println!("> loading DeepFilterNet…");
+                    if matches!(k, EngineKind::Dfn | EngineKind::Max) && ctl.engine_kind() != k {
+                        println!("> loading the model…");
                     }
                     ctl.set_engine(k).map(|c| match c {
                         Change::Started => format!("switching to {} ({})", k.name(), k.label()),
@@ -540,6 +561,7 @@ fn run() -> Result<(), String> {
         match (before, ctl.hear()) {
             (Hear::Recording, Hear::Ready) => println!("> recorded — type \"play\" to hear it"),
             (Hear::Playing, Hear::Ready) => println!("> played"),
+            (Hear::Live, Hear::Idle | Hear::Ready) => println!("> listening ended"),
             _ => {}
         }
 
@@ -643,6 +665,7 @@ fn run() -> Result<(), String> {
                     1 => "rnnoise",
                     2 => "dfn",
                     3 => "off",
+                    4 => "max",
                     _ => "?",
                 },
                 t.frames,

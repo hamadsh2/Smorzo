@@ -39,6 +39,7 @@ use smorzo::engine::OutputMode;
 use smorzo::params::{
     AGC_MAX_DB_MAX, AGC_MAX_DB_MIN, EQ_DB_LIMIT, EqPreset, GATE_DB_MAX, GATE_DB_MIN, Params,
 };
+use smorzo::playback::LIVE_SECONDS;
 use smorzo::stats;
 use smorzo::tune::{self, Failure, Phase, Suggestion};
 
@@ -48,6 +49,8 @@ use super::health::{Health, Hints};
 use super::licenses::{self, License};
 use super::meter::{self, Meter};
 use super::theme::{set as set_theme, *};
+use super::titlebar;
+use super::wave::Wave;
 use super::{
     AppState, UpdateState, check_updates, hotkey, install_update, restart, save_soon, toggle_mute,
 };
@@ -254,7 +257,10 @@ pub struct MainWindow {
     /// its text reflowed for the window's width.
     open_license: Option<(usize, SharedString)>,
     meter_in: Meter,
-    meter_out: Meter,
+    /// The live wave on the main page.
+    wave: Wave,
+    /// Which part of Settings is shown.
+    tab: Tab,
     cpu_pct: f64,
     private_mb: f64,
     last_cpu: Duration,
@@ -373,7 +379,7 @@ impl MainWindow {
                     .map(|s| {
                         (
                             s.stats.clone(),
-                            matches!(s.hear, Hear::Recording | Hear::Playing),
+                            matches!(s.hear, Hear::Recording | Hear::Playing | Hear::Live),
                         )
                     })
                     .unwrap_or((None, false));
@@ -400,24 +406,31 @@ impl MainWindow {
                             send(Command::ForgetClip, cx);
                         }
                     }
-                    if !visible.load(Relaxed) || this.page != Page::Main {
-                        // Hidden, or a page without meters: forget the levels so the
-                        // meters start from rest. Settings still shows live states
-                        // (echo removal, update check), so it redraws once a second.
-                        this.meter_in.reset();
-                        this.meter_out.reset();
-                        if visible.load(Relaxed) && this.page == Page::Settings && second {
-                            cx.notify();
-                        }
-                        return;
+                    // The wave is on the main page, the Mic meter in the open noise gate
+                    // settings. Anywhere else (and hidden) both are forgotten, so they
+                    // start from rest; Settings still shows live states (echo removal,
+                    // update check), so it redraws once a second.
+                    let shown = visible.load(Relaxed);
+                    let wave = shown && this.page == Page::Main;
+                    let meter = shown && this.page == Page::Settings && this.gate_open();
+                    let was_moving = this.wave.is_moving() || this.meter_in.is_moving();
+                    if wave {
+                        this.wave.update(lin, lout);
+                    } else {
+                        this.wave.reset();
                     }
-                    let was_moving = this.meter_in.is_moving() || this.meter_out.is_moving();
-                    this.meter_in.update(lin, dt);
-                    this.meter_out.update(lout, dt);
-                    let moving = this.meter_in.is_moving() || this.meter_out.is_moving();
-                    // Draw while moving, one last frame when they come to rest, and
-                    // once a second for the readouts.
-                    if was_moving || moving || second || hear_busy {
+                    if meter {
+                        this.meter_in.update(lin, dt);
+                    } else {
+                        this.meter_in.reset();
+                    }
+                    let moving = this.wave.is_moving() || this.meter_in.is_moving();
+                    // Draw while moving, one last frame when it comes to rest, and once
+                    // a second for the readouts.
+                    if (wave || meter) && (was_moving || moving)
+                        || wave && hear_busy
+                        || shown && this.page != Page::About && second
+                    {
                         cx.notify();
                     }
                 });
@@ -456,7 +469,8 @@ impl MainWindow {
             page: Page::Main,
             open_license: None,
             meter_in: Meter::default(),
-            meter_out: Meter::default(),
+            wave: Wave::default(),
+            tab: Tab::Devices,
             cpu_pct: 0.0,
             private_mb: stats::process_memory().map_or(0.0, |(_, p)| p as f64 / 1_048_576.0),
             last_cpu: stats::process_cpu_time().unwrap_or_default(),
@@ -465,6 +479,11 @@ impl MainWindow {
             _subs: subs,
             _refresh: refresh,
         }
+    }
+
+    /// The noise gate's settings are open (they hold the Mic meter).
+    fn gate_open(&self) -> bool {
+        self.tab == Tab::Voice && self.expanded == Some(Stage::Gate)
     }
 
     /// Whole-process CPU and private memory, like the CLI's report.
@@ -489,6 +508,11 @@ impl MainWindow {
         now: Instant,
         cx: &mut Context<Self>,
     ) {
+        // Muted (e.g. with the shortcut) there is nothing to measure: stop, and the row
+        // says to unmute first.
+        if self.params.muted.load(Relaxed) && self.tuning.take().is_some() {
+            cx.notify();
+        }
         if let Some((t, engine)) = self.tuning.as_mut() {
             let done = match t.tick() {
                 Phase::Done(r) => Some((r.clone(), *engine)),
@@ -566,6 +590,8 @@ impl MainWindow {
             .cursor_pointer()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .child("Tune for my room")
@@ -610,7 +636,8 @@ impl MainWindow {
         };
         let start = button("tune-start", start_label, self.tune_done.is_none())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_tune(cx)));
-        let running = st.state == State::Running;
+        let muted = self.params.muted.load(Relaxed);
+        let running = st.state == State::Running && !muted;
         if let Some((t, _)) = &self.tuning {
             let (title, hint) = match t.phase() {
                 Phase::Quiet => (
@@ -654,13 +681,15 @@ impl MainWindow {
                     );
                 }
                 if s.noisy {
-                    notes.push(if *engine == Some(EngineKind::Dfn) {
-                        "Your room is loud next to your voice, so the gate can't fully \
+                    notes.push(
+                        if matches!(engine, Some(EngineKind::Dfn | EngineKind::Max)) {
+                            "Your room is loud next to your voice, so the gate can't fully \
                          separate them."
-                    } else {
-                        "Your room is loud next to your voice, so the gate can't fully \
+                        } else {
+                            "Your room is loud next to your voice, so the gate can't fully \
                          separate them. High quality removes more noise; tune again with it."
-                    });
+                        },
+                    );
                 }
                 body.child(result_line(
                     "Noise gate",
@@ -704,6 +733,8 @@ impl MainWindow {
                 .child(caption(if running {
                     "Takes 10 seconds: 5 quiet, then 5 talking. Nothing changes until you \
                      apply it."
+                } else if muted {
+                    "Unmute first, so Smorzo can hear you."
                 } else {
                     "Start Smorzo with your microphone first."
                 }))
@@ -712,11 +743,91 @@ impl MainWindow {
         }
     }
 
-    /// "Hear yourself": record 5 s of the cleaned voice, then play it back once. Never
-    /// live, so your voice is never doubled in a screen share or recording.
-    fn hear_row(&self, st: &Status, cx: &mut Context<Self>) -> AnyElement {
+    /// The top panel: how things stand, the live wave, and the two things you reach for:
+    /// Mute and hearing yourself.
+    fn hero(&self, st: &Status, cx: &mut Context<Self>) -> impl IntoElement {
         let running = st.state == State::Running;
         let muted = self.params.muted.load(Relaxed);
+        let (dot, title) = match &st.state {
+            State::Running if muted => (TEXT_SECONDARY, "Muted"),
+            State::Running => (ACCENT, "Live"),
+            State::Starting => (TEXT_SECONDARY, "Starting…"),
+            State::NeedsDevices => (TEXT_SECONDARY, "Not set up yet"),
+            State::Waiting(_) => (WARNING, "Waiting for device"),
+            State::Stopped(_) => (WARNING, "Stopped"),
+        };
+        let key = |color: gpui::Hsla, text: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(SP_4)
+                .child(div().size(px(6.0)).rounded_full().bg(color))
+                .child(caption(text))
+        };
+        let shortcut = cx
+            .global::<AppState>()
+            .hotkeys
+            .as_ref()
+            .and_then(|h| h.current())
+            .map(hotkey::label);
+        let (icon, label) = if muted {
+            (assets::MIC_OFF, "Unmute")
+        } else {
+            (assets::MIC, "Mute")
+        };
+        let mute = big_button("mute", icon, label, muted)
+            .on_click(|_: &ClickEvent, _, cx| toggle_mute(cx));
+        // Hear yourself, two ways: live, or a short recording. One at a time.
+        let free = running && !muted && matches!(st.hear, Hear::Idle | Hear::Ready);
+        let hear = |id, icon, label, cmd: fn() -> Command| {
+            big_button(id, icon, label, false).map(|d| {
+                if free {
+                    d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.hear_used = true;
+                        send(cmd(), cx);
+                        cx.notify();
+                    }))
+                } else {
+                    d.opacity(0.5).cursor_default()
+                }
+            })
+        };
+        let live = hear("hear-live", assets::LISTEN, "Hear live", || Command::Listen);
+        let record = hear("hear", assets::RECORD, "Record 5 s", || Command::Record);
+        let hint: SharedString = match (muted, shortcut) {
+            (true, _) => "Nobody hears your voice right now.".into(),
+            (false, Some(k)) => format!("Press {k} to mute from anywhere, even in a game.").into(),
+            (false, None) => "Check how you sound: live, or from a short recording.".into(),
+        };
+        panel()
+            .gap(SP_12)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SP_8)
+                    .child(div().size(px(8.0)).rounded_full().bg(c(dot)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(TITLE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(key(c(TEXT_SECONDARY).opacity(0.6), "Your mic"))
+                    .child(div().w(SP_4))
+                    .child(key(c(ACCENT), "What others hear")),
+            )
+            .child(div().h(px(96.0)).child(self.wave.view(running)))
+            .child(div().flex().gap(SP_8).child(mute).child(live).child(record))
+            .child(caption(hint))
+            .children(self.hear_strip(st, cx))
+    }
+
+    /// "Hear yourself" while it is in use: a recording of 5 s that plays back once, or
+    /// live for 30 s at most. Both say that people watching your screen share hear it too.
+    fn hear_strip(&self, st: &Status, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let can_record = st.state == State::Running && !self.params.muted.load(Relaxed);
         let click = |cmd: fn() -> Command| {
             cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                 this.hear_used = true;
@@ -724,75 +835,66 @@ impl MainWindow {
                 cx.notify();
             })
         };
-        let (hint, controls): (SharedString, Div) = match st.hear {
-            Hear::Recording => (
-                "Recording… talk normally.".into(),
-                div().flex().child(
-                    button("hear-stop", "Cancel", false).on_click(click(|| Command::StopHear)),
-                ),
-            ),
-            Hear::Playing => (
-                "Playing in your headphones…".into(),
-                div().flex().child(
-                    button("hear-stop", "Stop", false).on_click(click(|| Command::StopHear)),
-                ),
-            ),
-            Hear::Ready => (
-                "Plays once. Screen-share viewers hear it too.".into(),
-                div()
-                    .flex()
-                    .gap(SP_8)
-                    .child(button("hear-play", "Play", true).on_click(click(|| Command::Play)))
-                    .when(running && !muted, |d| {
+        let row = |text: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(SP_8)
+                .child(div().flex_1().min_w_0().child(caption(text)))
+        };
+        let stop = |label| button("hear-stop", label, false).on_click(click(|| Command::StopHear));
+        let body = match st.hear {
+            Hear::Idle => None,
+            Hear::Recording => Some(row("Recording… talk normally.").child(stop("Cancel"))),
+            Hear::Playing => Some(row("Playing in your headphones…").child(stop("Stop"))),
+            Hear::Live => {
+                let left = (1.0 - st.hear_progress) * LIVE_SECONDS as f32;
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(SP_8)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(caption("You hear yourself, a moment late."))
+                                .child(caption("Screen-share viewers hear it too.")),
+                        )
+                        .child(numeric(
+                            div()
+                                .text_size(px(CAPTION))
+                                .child(format!("{:.0} s", left.ceil())),
+                        ))
+                        .child(stop("Stop")),
+                )
+            }
+            Hear::Ready => Some(
+                row("Ready. Screen-share viewers hear it too.")
+                    .when(can_record, |d| {
                         d.child(
                             button("hear-record", "Redo", false)
                                 .on_click(click(|| Command::Record)),
                         )
-                    }),
-            ),
-            Hear::Idle => (
-                if !running {
-                    "Choose a microphone first.".into()
-                } else if muted {
-                    "Unmute to record.".into()
-                } else {
-                    "Record 5 s of your voice as others hear it.".into()
-                },
-                div().flex().when(running && !muted, |d| {
-                    d.child(
-                        button("hear-record", "Record", true).on_click(click(|| Command::Record)),
-                    )
-                }),
+                    })
+                    .child(button("hear-play", "Play", true).on_click(click(|| Command::Play))),
             ),
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(SP_8)
-            .pt(SP_12)
-            .border_t_1()
-            .border_color(c(BORDER))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(SP_12)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child("Hear yourself")
-                            .child(caption(hint)),
-                    )
-                    .child(controls.flex_none()),
-            )
-            .when(st.hear == Hear::Recording, |d| {
-                d.child(progress_bar(st.hear_progress))
-            })
-            .when_some(st.hear_error.clone(), |d, e| d.child(note(e)))
-            .into_any_element()
+        if body.is_none() && st.hear_error.is_none() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(SP_8)
+                .children(body)
+                .when(matches!(st.hear, Hear::Recording | Hear::Live), |d| {
+                    d.child(progress_bar(st.hear_progress))
+                })
+                .when_some(st.hear_error.clone(), |d, e| d.child(note(e)))
+                .into_any_element(),
+        )
     }
 
     /// Bring the pickers in line with the control thread's lists and choices.
@@ -820,40 +922,42 @@ impl MainWindow {
         }
     }
 
-    /// Noise removal card: engine segments, what the engine is for, strength, and the
-    /// post-filter switch while High quality is selected.
+    /// Noise removal: the four engines, each with what it's for, and the strength.
     fn engine_card(&self, st: &Status, cx: &mut Context<Self>) -> impl IntoElement {
         let current = st.loading.or(st.engine);
-        let segments = [
-            (EngineKind::Off, "Off"),
-            (EngineKind::Rnnoise, "Light"),
-            (EngineKind::Dfn, "High quality"),
-        ];
-        let hint = match (st.loading, current) {
-            (Some(EngineKind::Dfn), _) => "Loading DeepFilterNet…",
-            (Some(_), _) => "Switching…",
-            (None, Some(EngineKind::Off)) => "Off — passthrough, to hear the difference",
-            (None, Some(k)) => k.label(),
-            (None, None) => "",
+        let tile = |kind: EngineKind, about: &'static str| {
+            let selected = current == Some(kind);
+            let about = if st.loading == Some(kind) {
+                "Loading…"
+            } else {
+                about
+            };
+            choice(kind.name(), selected)
+                .flex_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(engine_short(kind)),
+                )
+                .child(caption(about))
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    send(Command::SetEngine(kind), cx);
+                    save_soon(cx);
+                })
         };
+        let row = || div().flex().gap(SP_8);
         card("Noise removal")
-            .child(segmented(
-                segments.into_iter().map(|(kind, title)| {
-                    (
-                        SharedString::from(kind.name()),
-                        title,
-                        current == Some(kind),
-                        Box::new(move |cx: &mut App| {
-                            send(Command::SetEngine(kind), cx);
-                            save_soon(cx);
-                        }) as Box<dyn Fn(&mut App)>,
-                    )
-                }),
-                LABEL,
-                32.0,
-            ))
-            .child(div().mb(SP_8).child(caption(hint)))
-            .child(self.strength_row(st, cx))
+            .child(
+                row()
+                    .child(tile(EngineKind::Rnnoise, "Gaming. Lightest."))
+                    .child(tile(EngineKind::Dfn, "Calls and recording")),
+            )
+            .child(
+                row()
+                    .child(tile(EngineKind::Max, "Loud rooms, keyboards"))
+                    .child(tile(EngineKind::Off, "To hear the difference")),
+            )
+            .child(div().pt(SP_4).child(self.strength_row(st, cx)))
     }
 
     /// High quality's post-filter (Settings → Voice, only while High quality is on).
@@ -1127,48 +1231,6 @@ impl MainWindow {
             .into_any_element()
     }
 
-    /// Mute switch. Same action as the tray item and the shortcut.
-    fn mute_row(&self, cx: &App) -> AnyElement {
-        let muted = self.params.muted.load(Relaxed);
-        let shortcut = cx
-            .global::<AppState>()
-            .hotkeys
-            .as_ref()
-            .and_then(|h| h.current())
-            .map(hotkey::label);
-        div()
-            .flex()
-            .items_center()
-            .gap(SP_12)
-            .py(SP_12)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child("Mute")
-                    .child(caption(match (muted, shortcut) {
-                        (true, _) => SharedString::from("Nothing is sent to CABLE Input"),
-                        (false, Some(k)) => format!("Shortcut: {k}").into(),
-                        (false, None) => "Silences your voice everywhere".into(),
-                    })),
-            )
-            .child(
-                div().flex_none().cursor_pointer().child(
-                    Switch::new("mute")
-                        .checked(muted)
-                        .on_click(|checked: &bool, _, cx| {
-                            let now = cx.global::<AppState>().audio.params.muted.load(Relaxed);
-                            if *checked != now {
-                                toggle_mute(cx);
-                            }
-                        }),
-                ),
-            )
-            .into_any_element()
-    }
-
     /// The global mute shortcut. Click the box, then press the new combination.
     fn shortcut_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let st = cx.global::<AppState>();
@@ -1320,28 +1382,6 @@ impl MainWindow {
         column()
             .child(
                 div()
-                    .id("back")
-                    .flex()
-                    .items_center()
-                    .gap(SP_4)
-                    .text_color(c(TEXT_SECONDARY))
-                    .cursor_pointer()
-                    .hover(|d| d.text_color(c(TEXT_PRIMARY)))
-                    .child(
-                        svg()
-                            .path(assets::CHEVRON_LEFT)
-                            .size(px(16.0))
-                            .text_color(c(TEXT_SECONDARY)),
-                    )
-                    .child("Back")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.page = Page::Settings;
-                        this.open_license = None;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
                     .flex()
                     .items_center()
                     .gap(SP_12)
@@ -1362,7 +1402,10 @@ impl MainWindow {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Smorzo"),
                             )
-                            .child(caption(concat!("Version ", env!("CARGO_PKG_VERSION")))),
+                            .child(caption(concat!(
+                                "Just your voice. Version ",
+                                env!("CARGO_PKG_VERSION")
+                            ))),
                     ),
             )
             .child(
@@ -1578,6 +1621,9 @@ impl MainWindow {
         let (hint, problem): (SharedString, Option<String>) = match (&st.echo, on) {
             (_, false) => ("For open-back headphones.".into(), None),
             _ if st.headphones.is_none() => ("Choose your headphones in Settings.".into(), None),
+            (Some(EchoState::On(_)), true) if st.hear == Hear::Live => {
+                ("Paused while you hear yourself.".into(), None)
+            }
             (Some(EchoState::On(_)), true) => (
                 match removing {
                     Some(db) => format!("On — removing about {db:.0} dB of echo.").into(),
@@ -1601,6 +1647,7 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .gap(SP_12)
+                    .child(row_icon(assets::HEADPHONES, on))
                     .child(
                         div()
                             .flex_1()
@@ -1639,9 +1686,9 @@ impl MainWindow {
                 "Play something in an app, and it shows up here.".into(),
                 None,
             ),
-            (None, _) => ("Pick an app to mix its sound into your mic.".into(), None),
+            (None, _) => ("Pick an app to send its sound too.".into(), None),
             (Some(a), false) => (
-                format!("{} is picked. Switch on to mix it in.", a.name).into(),
+                format!("Switch on to send {}'s sound too.", a.name).into(),
                 None,
             ),
             (Some(a), true) => match &st.app_state {
@@ -1677,6 +1724,7 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .gap(SP_12)
+                    .child(row_icon(assets::MUSIC, on))
                     .child(
                         div()
                             .flex_1()
@@ -1703,7 +1751,7 @@ impl MainWindow {
             .when(!st.app_list.is_empty(), |d| {
                 d.child(div().flex().flex_wrap().gap(SP_8).children(chips))
             })
-            .when(picked.is_some(), |d| {
+            .when(picked.is_some() && on, |d| {
                 d.child(
                     div()
                         .flex()
@@ -1921,13 +1969,14 @@ impl MainWindow {
         let body = div().flex().flex_col().gap(SP_12).pt(SP_12);
         match stage {
             Stage::Gate => body
+                .child(level_meter(self.meter_in, p.gate_threshold_db()))
                 .child(value_slider(
                     &self.gate,
                     self.value_cell(Field::Gate, db(p.gate_threshold_db()), true, cx),
                 ))
                 .child(caption(
                     "Higher cuts more between words; lower lets quiet speech through. \
-                     The mark on the Mic meter shows where it opens.",
+                     The line on the meter shows where it opens.",
                 )),
             Stage::Agc => body
                 .child(value_slider(
@@ -2009,6 +2058,69 @@ fn value_slider(s: &Entity<SliderState>, value: AnyElement) -> impl IntoElement 
         .child(value)
 }
 
+/// One of a few choices, as a tile: the picked one is lit and outlined in `accent`.
+fn choice(id: &'static str, selected: bool) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .px(SP_12)
+        .py(SP_8)
+        .rounded(RADIUS_CONTROL)
+        .border_1()
+        .cursor_pointer()
+        .map(|d| {
+            if selected {
+                d.bg(c(ELEVATED)).border_color(c(ACCENT))
+            } else {
+                d.bg(c(BG))
+                    .border_color(c(BG))
+                    .hover(|d| d.bg(c(ELEVATED)).border_color(c(ELEVATED)))
+            }
+        })
+}
+
+/// A wide button with an icon. `lit` fills it with `accent` (Unmute while muted).
+fn big_button(
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    lit: bool,
+) -> gpui::Stateful<Div> {
+    let ink = if lit { ON_ACCENT } else { TEXT_PRIMARY };
+    let (bg, hover) = if lit {
+        (ACCENT, ACCENT_HOVER)
+    } else {
+        (ELEVATED, BORDER)
+    };
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(40.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(SP_8)
+        .rounded(RADIUS_CONTROL)
+        .bg(c(bg))
+        .hover(|d| d.bg(c(hover)))
+        .cursor_pointer()
+        .text_color(c(ink))
+        .font_weight(FontWeight::MEDIUM)
+        .child(svg().path(icon).size(px(16.0)).text_color(c(ink)))
+        .child(label)
+}
+
+/// The icon in front of a switch row: `accent` while it's on.
+fn row_icon(icon: &'static str, on: bool) -> impl IntoElement {
+    svg()
+        .path(icon)
+        .size(px(18.0))
+        .flex_none()
+        .text_color(c(if on { ACCENT } else { TEXT_SECONDARY }))
+}
+
 /// A segmented control: equal segments on a `bg` track, the selected one `accent`.
 fn segmented(
     items: impl Iterator<Item = (SharedString, &'static str, bool, Box<dyn Fn(&mut App)>)>,
@@ -2046,23 +2158,43 @@ fn segmented(
         }))
 }
 
-/// A panel on `surface` with a small label on top.
 /// The update row's button: its label and what it does.
 type UpdateButton = Option<(&'static str, fn(&mut App))>;
 
 const REPO_URL: &str = "https://github.com/hamadsh2/Smorzo";
 
-/// The scrolling window background with the app font and text defaults. Each page has
-/// its own `id`, so each keeps its own scroll position.
-fn page(id: &'static str) -> gpui::Stateful<Div> {
+/// The window: the title bar, and under it the page, which scrolls if it has to. Each
+/// page has its own `id`, so each keeps its own scroll position.
+fn page(id: &'static str, bar: AnyElement, content: impl IntoElement) -> Div {
     div()
-        .id(id)
         .size_full()
-        .overflow_y_scroll()
+        .flex()
+        .flex_col()
         .bg(c(BG))
         .font_family(FONT)
         .text_color(c(TEXT_PRIMARY))
         .text_size(px(BODY))
+        .child(bar)
+        .child(
+            div()
+                .id(id)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(content),
+        )
+}
+
+/// The back arrow in the title bar of an inner page.
+fn back_button(to: Page, cx: &mut Context<MainWindow>) -> AnyElement {
+    titlebar::icon_button("back", assets::CHEVRON_LEFT)
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.page = to;
+            this.open_license = None;
+            cx.notify();
+        }))
+        .into_any_element()
 }
 
 /// Tabular numerals for a value that changes while you watch (slider values, CPU,
@@ -2085,25 +2217,31 @@ fn column() -> Div {
         .mx_auto()
         .flex()
         .flex_col()
-        .gap(SP_16)
-        .p(SP_24)
+        .gap(SP_12)
+        .px(SP_16)
+        .pt(SP_4)
+        .pb(SP_16)
 }
 
-fn card(title: &'static str) -> Div {
+/// An empty panel.
+fn panel() -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(SP_8)
         .p(SP_16)
         .bg(c(SURFACE))
         .rounded(RADIUS_PANEL)
-        .child(
-            div()
-                .text_size(px(LABEL))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(c(TEXT_SECONDARY))
-                .child(title),
-        )
+}
+
+/// A panel with a small label on top.
+fn card(title: &'static str) -> Div {
+    panel().gap(SP_8).child(
+        div()
+            .text_size(px(LABEL))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(c(TEXT_SECONDARY))
+            .child(title),
+    )
 }
 
 /// A panel of rows separated by hairlines (no label).
@@ -2129,79 +2267,43 @@ fn caption(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
-/// One level meter: `accent` body, `meter_peak` only in the top 10% and for the
-/// peak-hold tick, on an `elevated` track. `mark` is an optional thin `text_secondary`
-/// line (the gate threshold on the Mic meter).
-/// `dim`: drawn in `text_secondary` (the Mic meter while muted: you can see you're
-/// talking, but nothing is sent).
-fn level_meter(
-    label: &'static str,
-    m: Meter,
-    live: bool,
-    mark: Option<f32>,
-    dim: bool,
-) -> impl IntoElement {
+/// The Mic meter in the noise gate's settings: `accent` body, `meter_peak` in the top
+/// 10% and for the peak-hold tick, on an `elevated` track. The thin line marks where the
+/// gate opens.
+fn level_meter(m: Meter, gate_db: f32) -> impl IntoElement {
     const HOT: f32 = 0.9;
-    let (body, hot) = if dim {
-        (TEXT_SECONDARY, TEXT_SECONDARY)
-    } else {
-        (ACCENT, METER_PEAK)
+    let mark = meter::position(10f32.powf(gate_db / 20.0));
+    let tick = |at: f32, w: f32, color: Tok| {
+        div()
+            .absolute()
+            .top_0()
+            .h_full()
+            .w(px(w))
+            .left(relative(at))
+            .bg(c(color))
     };
-    let (level, peak) = if live { (m.level, m.peak) } else { (0.0, 0.0) };
     div()
-        .flex()
-        .items_center()
-        .gap(SP_12)
+        .relative()
+        .h(px(8.0))
+        .rounded(RADIUS_CONTROL)
+        .bg(c(ELEVATED))
+        .overflow_hidden()
         .child(
             div()
-                .w(px(48.0))
-                .text_size(px(LABEL))
-                .text_color(c(TEXT_SECONDARY))
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_1()
-                .relative()
-                .h(px(8.0))
-                .rounded(RADIUS_CONTROL)
-                .bg(c(ELEVATED))
-                .overflow_hidden()
+                .size_full()
+                .flex()
+                .child(div().h_full().w(relative(m.level.min(HOT))).bg(c(ACCENT)))
                 .child(
                     div()
-                        .size_full()
-                        .flex()
-                        .child(div().h_full().w(relative(level.min(HOT))).bg(c(body)))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative((level - HOT).max(0.0)))
-                                .bg(c(hot)),
-                        ),
-                )
-                .when_some(mark, |d, at| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .h_full()
-                            .w(px(1.0))
-                            .left(relative(at))
-                            .bg(c(TEXT_SECONDARY)),
-                    )
-                })
-                .when(peak > 0.01, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .h_full()
-                            .w(px(2.0))
-                            .left(relative((peak - 0.01).max(0.0)))
-                            .bg(c(hot)),
-                    )
-                }),
+                        .h_full()
+                        .w(relative((m.level - HOT).max(0.0)))
+                        .bg(c(METER_PEAK)),
+                ),
         )
+        .when(mark > 0.0, |d| d.child(tick(mark, 1.0, TEXT_PRIMARY)))
+        .when(m.peak > 0.01, |d| {
+            d.child(tick((m.peak - 0.01).max(0.0), 2.0, METER_PEAK))
+        })
 }
 
 /// A small button: `primary` is `accent`-filled (one per group), the others outlined.
@@ -2330,7 +2432,20 @@ fn engine_short(k: EngineKind) -> &'static str {
         EngineKind::Off => "Off",
         EngineKind::Rnnoise => "Light",
         EngineKind::Dfn => "High quality",
+        EngineKind::Max => "Max",
     }
+}
+
+/// The 2px line inside the left edge of a warning.
+fn warning_rule() -> impl IntoElement {
+    div()
+        .absolute()
+        .left(SP_12)
+        .top(SP_12)
+        .bottom(SP_12)
+        .w(px(2.0))
+        .rounded_full()
+        .bg(c(WARNING))
 }
 
 /// Calm warning card: 2px `warning` rule on the left, text in `text_primary`.
@@ -2338,11 +2453,13 @@ fn warning_card(what: impl Into<SharedString>, fix: impl Into<SharedString>) -> 
     div()
         .flex()
         .flex_col()
+        .relative()
         .gap(SP_4)
         .p(SP_12)
+        .pl(SP_24)
         .bg(c(SURFACE))
-        .border_l_2()
-        .border_color(c(WARNING))
+        .rounded(RADIUS_PANEL)
+        .child(warning_rule())
         .text_size(px(LABEL))
         .child(div().text_color(c(TEXT_PRIMARY)).child(what.into()))
         .child(div().text_color(c(TEXT_SECONDARY)).child(fix.into()))
@@ -2355,72 +2472,23 @@ fn step(n: u8, text: &'static str) -> impl IntoElement {
         .w_full()
         .gap(SP_8)
         .text_color(c(TEXT_SECONDARY))
-        .child(div().flex_none().child(format!("{n}.")))
+        .child(div().flex_none().w(SP_12).child(format!("{n}.")))
         .child(div().flex_1().min_w_0().child(text))
-}
-
-/// Header: the Smorzo mark, wordmark and tagline, and a small status pill.
-fn header(state: &State, muted: bool) -> impl IntoElement {
-    let (dot, text) = match state {
-        State::Running if muted => (TEXT_SECONDARY, "Muted"),
-        State::Running => (ACCENT, "Running"),
-        State::Starting => (TEXT_SECONDARY, "Starting…"),
-        State::NeedsDevices => (TEXT_SECONDARY, "Choose a microphone"),
-        State::Waiting(_) => (WARNING, "Waiting for device"),
-        State::Stopped(_) => (WARNING, "Stopped"),
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap(SP_12)
-        .child(
-            svg()
-                .path(assets::MARK)
-                .size(px(28.0))
-                .flex_none()
-                .text_color(c(ACCENT)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(px(HEADING))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Smorzo"),
-                )
-                .child(caption("Just your voice.")),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(SP_8)
-                .px(SP_12)
-                .py(SP_4)
-                .bg(c(SURFACE))
-                .rounded(RADIUS_CONTROL)
-                .text_size(px(CAPTION))
-                .text_color(c(TEXT_SECONDARY))
-                .child(div().size(px(6.0)).rounded_full().bg(c(dot)))
-                .child(text),
-        )
 }
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.page == Page::About {
-            return page("about").child(self.about_page(cx));
+            let bar = titlebar::bar("About", Some(back_button(Page::Settings, cx)), vec![]);
+            return page("about", bar, self.about_page(cx));
         }
         let st = self.status.lock().map(|s| s.clone()).unwrap_or_default();
         self.sync_pickers(&st, window, cx);
         if self.page == Page::Settings {
-            return page("settings").child(self.settings_page(&st, cx));
+            let bar = titlebar::bar("Settings", Some(back_button(Page::Main, cx)), vec![]);
+            return page(self.tab.id(), bar, self.settings_page(&st, cx));
         }
         let running = st.state == State::Running;
-        let muted = self.params.muted.load(Relaxed);
 
         let mut warnings: Vec<AnyElement> = Vec::new();
         if st.cable_missing {
@@ -2468,6 +2536,7 @@ impl Render for MainWindow {
                         button("choose-devices", "Choose", true).on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 this.page = Page::Settings;
+                                this.tab = Tab::Devices;
                                 cx.notify();
                             },
                         )),
@@ -2527,11 +2596,6 @@ impl Render for MainWindow {
         let latency = st
             .latency_ms
             .map_or("—".to_string(), |ms| format!("{ms:.0} ms"));
-        // Where the gate opens, on the Mic meter (only if the gate is on and the
-        // threshold is inside the meter's −60…0 dB scale).
-        let gate_mark = (self.params.gate.load(Relaxed) && running)
-            .then(|| meter::position(10f32.powf(self.params.gate_threshold_db() / 20.0)))
-            .filter(|&x| x > 0.0);
         let readout = |label: &'static str, value: String| {
             div()
                 .flex()
@@ -2540,60 +2604,33 @@ impl Render for MainWindow {
                 .child(numeric(div()).text_color(c(TEXT_PRIMARY)).child(value))
         };
 
-        page("main").child(
-            column()
-                .child(header(&st.state, self.params.muted.load(Relaxed)))
-                .children(warnings)
-                .child(self.engine_card(&st, cx))
-                .child(
-                    card("Levels")
-                        .gap(SP_12)
-                        .child(level_meter("Mic", self.meter_in, running, gate_mark, muted))
-                        .child(level_meter("Output", self.meter_out, running, None, false))
-                        .child(self.hear_row(&st, cx)),
-                )
-                .child(list_card(vec![
-                    self.echo_row(&st, cx),
-                    self.app_card(&st, cx),
-                    self.mute_row(cx),
-                ]))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(SP_8)
-                        .text_size(px(CAPTION))
-                        .text_color(c(TEXT_SECONDARY))
-                        .child(readout("CPU", format!("{:.2}%", self.cpu_pct)))
-                        .child("·")
-                        .child(readout("Latency", latency))
-                        .child("·")
-                        .child(readout("Memory", format!("{:.0} MB", self.private_mb)))
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .id("open-settings")
-                                .flex()
-                                .items_center()
-                                .gap(SP_4)
-                                .text_size(px(BODY))
-                                .text_color(c(TEXT_PRIMARY))
-                                .cursor_pointer()
-                                .hover(|d| d.text_color(c(ACCENT)))
-                                .child("Settings")
-                                .child(
-                                    svg()
-                                        .path(assets::CHEVRON_RIGHT)
-                                        .size(px(14.0))
-                                        .text_color(c(TEXT_SECONDARY)),
-                                )
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.page = Page::Settings;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        )
+        let gear = titlebar::icon_button("open-settings", assets::SETTINGS)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.page = Page::Settings;
+                cx.notify();
+            }))
+            .into_any_element();
+        let content = column()
+            .children(warnings)
+            .child(self.hero(&st, cx))
+            .child(self.engine_card(&st, cx))
+            .child(list_card(vec![
+                self.app_card(&st, cx),
+                self.echo_row(&st, cx),
+            ]))
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .gap(SP_16)
+                    .text_size(px(CAPTION))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(readout("CPU", format!("{:.1}%", self.cpu_pct)))
+                    .child(readout("Delay", latency))
+                    .child(readout("Memory", format!("{:.0} MB", self.private_mb))),
+            );
+        page("main", titlebar::bar("Smorzo", None, vec![gear]), content)
     }
 }
 
@@ -2626,62 +2663,82 @@ impl MainWindow {
                 st.headphone_list.is_empty(),
             )
             .into_any_element(),
-            self.hide_row(st, cx),
         ];
-        let mut voice: Vec<AnyElement> = std::iter::once(self.tune_row(st, cx))
-            .chain(Stage::ALL.into_iter().map(|s| self.stage_row(s, cx)))
+        let mut voice: Vec<AnyElement> = Stage::ALL
+            .into_iter()
+            .map(|s| self.stage_row(s, cx))
             .collect();
         if st.engine == Some(EngineKind::Dfn) {
             voice.push(self.postfilter_row(st));
         }
-        column()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(SP_12)
-                    .child(
-                        div()
-                            .id("settings-back")
-                            .flex()
-                            .items_center()
-                            .gap(SP_4)
-                            .text_color(c(TEXT_SECONDARY))
-                            .cursor_pointer()
-                            .hover(|d| d.text_color(c(TEXT_PRIMARY)))
-                            .child(
-                                svg()
-                                    .path(assets::CHEVRON_LEFT)
-                                    .size(px(16.0))
-                                    .text_color(c(TEXT_SECONDARY)),
-                            )
-                            .child("Back")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.page = Page::Main;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(HEADING))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
-                    ),
-            )
-            .child(section("Devices", devices))
-            .child(section("Voice", voice))
-            .child(section("App through mic", self.app_settings(cx)))
-            .child(section("Shortcut", vec![self.shortcut_row(cx)]))
-            .child(section("Appearance", vec![theme_row()]))
-            .child(section(
-                "App",
-                vec![
-                    self.startup_row(cx),
-                    self.auto_update_row(cx),
-                    self.update_row(cx),
-                    self.about_row(cx),
-                ],
-            ))
+        let tabs = segmented(
+            Tab::ALL.into_iter().map(|t| {
+                let view = cx.entity();
+                (
+                    SharedString::from(t.id()),
+                    t.label(),
+                    t == self.tab,
+                    Box::new(move |cx: &mut App| {
+                        view.update(cx, |this, cx| {
+                            this.tab = t;
+                            cx.notify();
+                        })
+                    }) as Box<dyn Fn(&mut App)>,
+                )
+            }),
+            LABEL,
+            32.0,
+        );
+        let body = column().gap(SP_16).child(tabs);
+        match self.tab {
+            Tab::Devices => body
+                .child(section("Sound devices", devices))
+                .child(section("Screen sharing", vec![self.hide_row(st, cx)])),
+            Tab::Voice => body
+                .child(section("Quick setup", vec![self.tune_row(st, cx)]))
+                .child(section("Voice chain, in order", voice)),
+            Tab::General => body
+                .child(section("Theme", vec![theme_row()]))
+                .child(section("Mute", vec![self.shortcut_row(cx)]))
+                .child(section("App through mic", self.app_settings(cx)))
+                .child(section(
+                    "Smorzo",
+                    vec![
+                        self.startup_row(cx),
+                        self.auto_update_row(cx),
+                        self.update_row(cx),
+                        self.about_row(cx),
+                    ],
+                )),
+        }
+    }
+}
+
+/// The parts of Settings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Devices,
+    Voice,
+    General,
+}
+
+impl Tab {
+    const ALL: [Tab; 3] = [Tab::Devices, Tab::Voice, Tab::General];
+
+    fn id(self) -> &'static str {
+        match self {
+            Tab::Devices => "tab-devices",
+            Tab::Voice => "tab-voice",
+            Tab::General => "tab-general",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Devices => "Devices",
+            Tab::Voice => "Voice",
+            Tab::General => "General",
+        }
     }
 }
 
@@ -2693,37 +2750,64 @@ enum Page {
     About,
 }
 
-/// Settings → Appearance: the window's colors. Applies at once and is saved.
+/// Settings → General: the window's colors, each shown as a tiny window of its own.
+/// Applies at once and is saved.
 fn theme_row() -> AnyElement {
     let now = current();
+    let hex = |v: u32| -> gpui::Hsla { gpui::rgb(v).into() };
     div()
         .flex()
-        .flex_col()
         .gap(SP_8)
         .py(SP_12)
-        .child(
+        .children(ThemeName::ALL.into_iter().map(|t| {
+            let p = t.palette();
+            let bar = |w: f32, color: u32| {
+                div()
+                    .h(px(4.0))
+                    .w(relative(w))
+                    .rounded_full()
+                    .bg(hex(color))
+            };
             div()
+                .id(t.id())
+                .flex_1()
                 .flex()
                 .flex_col()
-                .child("Theme")
-                .child(caption("Only the window's colors change.")),
-        )
-        .child(segmented(
-            ThemeName::ALL.into_iter().map(move |t| {
-                (
-                    SharedString::from(format!("theme-{}", t.id())),
-                    t.label(),
-                    t == now,
-                    Box::new(move |cx: &mut App| {
-                        set_theme(t, cx);
-                        cx.global_mut::<AppState>().settings.theme = t.id().into();
-                        save_soon(cx);
-                    }) as Box<dyn Fn(&mut App)>,
+                .items_center()
+                .gap(SP_4)
+                .cursor_pointer()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(48.0))
+                        .p(SP_8)
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .rounded(RADIUS_CONTROL)
+                        .border_2()
+                        .border_color(if t == now { c(ACCENT) } else { c(BORDER) })
+                        .bg(hex(p.bg))
+                        .child(bar(0.5, p.text_primary))
+                        .child(bar(0.9, p.text_secondary))
+                        .child(bar(0.7, p.accent)),
                 )
-            }),
-            LABEL,
-            28.0,
-        ))
+                .child(
+                    div()
+                        .text_size(px(CAPTION))
+                        .text_color(c(if t == now {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_SECONDARY
+                        }))
+                        .child(t.label()),
+                )
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    set_theme(t, cx);
+                    cx.global_mut::<AppState>().settings.theme = t.id().into();
+                    save_soon(cx);
+                })
+        }))
         .into_any_element()
 }
 

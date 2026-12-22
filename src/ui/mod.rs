@@ -25,8 +25,10 @@ mod main_window;
 mod mark;
 mod meter;
 mod theme;
+mod titlebar;
 mod tray;
 mod update;
+mod wave;
 mod win;
 
 use std::path::PathBuf;
@@ -107,7 +109,7 @@ struct Args {
     hidden: bool,
 }
 
-/// `smorzo.exe [--input NAME] [--output NAME] [--engine rnnoise|dfn|off] [--hidden]`
+/// `smorzo.exe [--input NAME] [--output NAME] [--engine rnnoise|dfn|max|off] [--hidden]`
 fn parse_args() -> Args {
     let mut a = Args {
         input: None,
@@ -437,11 +439,14 @@ fn open_main(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(400.0), px(800.0)),
+            size(px(420.0), px(812.0)),
             cx,
         ))),
         titlebar: Some(TitlebarOptions {
+            // Still the window's name for the taskbar and Alt+Tab; the bar itself is
+            // ours (`titlebar.rs`).
             title: Some("Smorzo".into()),
+            appears_transparent: true,
             ..Default::default()
         }),
         is_resizable: false,

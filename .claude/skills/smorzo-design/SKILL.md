@@ -14,7 +14,7 @@ gpui-component on its default styling, and never hard-code a hex value in a comp
 
 ## Color tokens and themes
 
-The user picks a theme in *Settings → Appearance*; **Warm stone is the default**. All
+The user picks a theme in *Settings → General*; **Warm stone is the default**. All
 four use the same tokens, defined once in `src/ui/theme.rs` (`PALETTES`). Components ask
 for a token with `c(ACCENT)` and never for a hex. The test
 `every_theme_keeps_text_readable` checks the contrast of every theme, so a new or
@@ -35,9 +35,9 @@ changed palette must still pass it.
 | `warning` | `#C48A72` | `#D08C76` | `#D47F74` | `#A4634E` | Calm warnings |
 
 **Theme rules:**
-- The meter body uses `accent`. The peak-hold tick and the top ~10% of the scale use `meter_peak`.
+- The meter and wave body use `accent`; the mic behind the wave is `text_secondary` at 40%. The peak-hold tick and the top ~10% of the scale use `meter_peak`.
 - The muted state uses `text_secondary`, never red.
-- The window's own title bar follows the theme: dark for the dark themes, light for Paper (`theme::match_title_bars`).
+- The title bar is ours (`src/ui/titlebar.rs`): `bg`, 48px, mark + name (or back arrow + page name) on the left, then page buttons, minimize, close as 32px icon buttons (hover `elevated`). No maximize: the window isn't resizable.
 - The app icon and tray icon do **not** follow the theme. The app icon is always the sage mark on `#1C1B1A`. The tray icon follows the taskbar.
 
 **Contrast:** the minimums below are enforced by the test.
@@ -78,18 +78,22 @@ changed palette must still pass it.
   hidden (zero GPU while hidden is a hard requirement).
 
 ## Components (apply to gpui-component)
-- **Engine selector:** segmented control — "Off" · "Light — for gaming" ·
-  "High quality — for recording & calls". Selected segment: `accent` fill or underline.
+- **Live wave (main page):** 3px rounded bars every 5px, newest on the right; mic grey
+  behind, output `accent` in front, `meter_peak` above 90%. Silence is a dotted flat line.
+  It moves only with sound.
+- **Engine selector:** 2×2 tiles (Light, High quality, Max, Off), each with one short line
+  on what it's for. Selected: `elevated` with a 1px `accent` border.
+- **Settings tabs:** segmented control; selected segment `accent` fill.
 - **Strength slider:** track `elevated`, fill `accent`, thumb `text_primary`, value in
   tabular numerals to the right.
-- **Toggles (chain stages):** off track `border`, on track `accent`. Label left in
+- **Toggles:** off track `border`, on track `accent`, knob `text_primary` (`surface` in Paper). Label left in
   `text_primary`, optional hint below in `text_secondary`.
 - **Device pickers:** dropdown on `surface`, menu on `elevated`, radius 8.
 - **Readouts (CPU / latency):** `caption`, `text_secondary` label + `text_primary`
   tabular value, e.g. `CPU 0.6%  ·  Latency 21 ms`.
-- **Mute state:** subtle — a small pill or the meter dimming to `text_secondary`, plus
-  "Muted" label. Never a red flashing banner.
-- **Warnings:** calm card on `surface` with a 2px `warning` left rule, one sentence of
+- **Mute state:** subtle — a `text_secondary` dot, "Muted", a grey-only wave, and the
+  Unmute button filled with `accent`. Never a red flashing banner.
+- **Warnings:** calm card on `surface` (radius 12) with a 2px `warning` rule inside its left edge, one sentence of
   what's wrong + one sentence of how to fix it.
 - Focus ring: 2px `accent`, offset 2px, for keyboard accessibility.
 

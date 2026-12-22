@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! DeepFilterNet 3 — "High quality — for recording & calls".
+//! DeepFilterNet 3 — "High quality — for recording & calls" — and the thread that runs
+//! it. "Max isolation" (`dpdf.rs`) uses the same thread and proxy with another model.
 //!
 //! Uses the `deep_filter` crate (imported as `df`): tract ONNX inference with the
 //! DeepFilterNet3 model embedded in the binary. Code and weights are MIT/Apache-2.0.
@@ -65,6 +66,18 @@ pub(crate) fn runtime_params(post_filter: bool) -> df::tract::RuntimeParams {
 
 const POST_FILTER_BETA: f32 = 0.02;
 
+/// A neural model that cleans one frame at a time, run by the model thread. (It doesn't
+/// have to be `Send`: it is created on that thread and never leaves it.)
+pub(crate) trait FrameModel {
+    /// Delay between input and output, in samples.
+    fn latency(&self) -> usize;
+    /// Clean one frame. `false` = it failed and must not be used again.
+    fn process(&mut self, input: &[f32; FRAME], output: &mut [f32; FRAME]) -> bool;
+}
+
+/// Loads a model; called on the model thread.
+type Loader = Box<dyn FnOnce() -> Result<Box<dyn FrameModel>, String> + Send>;
+
 /// State shared between the proxy and the model thread. Atomics only.
 struct Shared {
     quit: AtomicBool,
@@ -79,6 +92,7 @@ struct Shared {
 /// The proxy the processing chain owns. `Send` (it holds only ring halves, atomics,
 /// and thread handles), so it can be created on the main thread and moved to the worker.
 pub struct DeepFilter {
+    name: &'static str,
     to_model: HeapProd<f32>,
     from_model: HeapCons<f32>,
     shared: Arc<Shared>,
@@ -104,6 +118,25 @@ impl DeepFilter {
     /// Spawn the model thread, load the model there, and wait until it's ready.
     /// Call from the main thread (it blocks while loading), never from the audio path.
     pub fn start(post_filter: bool) -> Result<Self, String> {
+        Self::spawn(
+            "deepfilternet",
+            Box::new(move || Ok(Box::new(Dfn3::load(post_filter)?) as Box<dyn FrameModel>)),
+        )
+    }
+
+    /// The same for DPDFNet-2 ("Max isolation", see `dpdf.rs`).
+    pub fn start_max() -> Result<Self, String> {
+        Self::spawn(
+            "dpdfnet",
+            Box::new(|| {
+                crate::dpdf::DpdfNet::load()
+                    .map(|m| Box::new(m) as Box<dyn FrameModel>)
+                    .map_err(|e| format!("{e:#}"))
+            }),
+        )
+    }
+
+    fn spawn(name: &'static str, load: Loader) -> Result<Self, String> {
         let (to_model, model_in) = HeapRb::<f32>::new(FRAME * 4).split();
         // The answer ring is larger than the request ring, so the model thread can never
         // find it full and drop an answer (at most MAX_IN_FLIGHT + 1 are ever pending).
@@ -121,11 +154,12 @@ impl DeepFilter {
         let sh = Arc::clone(&shared);
         let join = thread::Builder::new()
             .name("smorzo-dfn".into())
-            .spawn(move || model_thread(model_in, model_out, sh, ready_tx, waker_rx, post_filter))
-            .map_err(|e| format!("could not start DeepFilterNet thread: {e}"))?;
+            .spawn(move || model_thread(model_in, model_out, sh, ready_tx, waker_rx, load))
+            .map_err(|e| format!("could not start the model thread: {e}"))?;
         let model_thread = join.thread().clone();
 
         let mut me = Self {
+            name,
             to_model,
             from_model,
             shared,
@@ -152,7 +186,7 @@ impl DeepFilter {
                 // Don't wait for it (that would hang Smorzo): detach the thread. Drop sets
                 // `quit`, so it exits on its own once loading ends.
                 me.join.take();
-                Err("DeepFilterNet did not finish loading".into())
+                Err("the model did not finish loading".into())
             }
         }
     }
@@ -183,7 +217,7 @@ impl DeepFilter {
 
 impl Denoiser for DeepFilter {
     fn name(&self) -> &'static str {
-        "deepfilternet"
+        self.name
     }
 
     fn latency(&self) -> usize {
@@ -265,58 +299,92 @@ impl Drop for AliveGuard {
     }
 }
 
+/// DeepFilterNet 3 itself, with the buffers its library wants.
+struct Dfn3 {
+    model: df::tract::DfTract,
+    // ndarray 2-D arrays (shape [channels, samples]) — like numpy arrays. Allocated
+    // once and reused.
+    noisy: ndarray::Array2<f32>,
+    enh: ndarray::Array2<f32>,
+}
+
+impl Dfn3 {
+    fn load(post_filter: bool) -> Result<Self, String> {
+        use df::tract::{DfParams, DfTract};
+        let model = DfTract::new(DfParams::default(), &runtime_params(post_filter))
+            .map_err(|e| e.to_string())?;
+        if model.sr != 48_000 || model.hop_size != FRAME {
+            return Err(format!(
+                "it expects {} Hz / {}-sample frames; Smorzo uses 48000 / {FRAME}",
+                model.sr, model.hop_size
+            ));
+        }
+        Ok(Self {
+            model,
+            noisy: ndarray::Array2::zeros((1, FRAME)),
+            enh: ndarray::Array2::zeros((1, FRAME)),
+        })
+    }
+}
+
+impl FrameModel for Dfn3 {
+    /// STFT analysis/synthesis costs one hop; the model looks `lookahead` hops ahead.
+    /// Checked by the test `deepfilter_latency_matches_measurement`.
+    fn latency(&self) -> usize {
+        self.model.hop_size * (self.model.lookahead + 1)
+    }
+
+    fn process(&mut self, input: &[f32; FRAME], output: &mut [f32; FRAME]) -> bool {
+        for (d, s) in self.noisy.iter_mut().zip(input) {
+            *d = *s;
+        }
+        let ok = self.model.process(self.noisy.view(), self.enh.view_mut());
+        for (o, e) in output.iter_mut().zip(self.enh.iter()) {
+            *o = *e;
+        }
+        // A broken number would mean a broken model for good: report it, and the original
+        // audio plays instead.
+        ok.is_ok() && output.iter().all(|v| v.is_finite())
+    }
+}
+
 fn model_thread(
     mut input: HeapCons<f32>,
     mut output: HeapProd<f32>,
     shared: Arc<Shared>,
     ready: mpsc::Sender<Result<(), String>>,
     waker_rx: mpsc::Receiver<Thread>,
-    post_filter: bool,
+    load: Loader,
 ) {
     let _guard = AliveGuard(Arc::clone(&shared));
-    // Same priority as the denoise worker: this thread is part of the audio path.
-    // Changes only this thread — no system setting.
-    // SAFETY: GetCurrentThread returns a pseudo-handle for the calling thread.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
-
-    use df::tract::{DfParams, DfTract};
-    // The crate panics (unwrap/expect) on a malformed model; catch that so it becomes
-    // an error message. Python analogy: try/except around the load.
-    let loaded = std::panic::catch_unwind(|| {
-        DfTract::new(DfParams::default(), &runtime_params(post_filter))
-    });
-    let mut model = match loaded {
+    // The libraries panic (unwrap/expect) on a malformed model; catch that so it
+    // becomes an error message. Python analogy: try/except around the load.
+    let mut model = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)) {
         Ok(Ok(m)) => m,
         Ok(Err(e)) => {
-            let _ = ready.send(Err(format!("DeepFilterNet model failed to load: {e}")));
+            let _ = ready.send(Err(format!("the model failed to load: {e}")));
             return;
         }
         Err(_) => {
-            let _ = ready.send(Err("DeepFilterNet model failed to load".into()));
+            let _ = ready.send(Err("the model failed to load".into()));
             return;
         }
     };
-    if model.sr != 48_000 || model.hop_size != FRAME {
-        let _ = ready.send(Err(format!(
-            "DeepFilterNet model expects {} Hz / {}-sample frames; Smorzo uses 48000 / {FRAME}",
-            model.sr, model.hop_size
-        )));
-        return;
-    }
-    // STFT analysis/synthesis costs one hop; the model looks `lookahead` hops ahead.
-    // Checked by the test `deepfilter_latency_matches_measurement`.
-    shared
-        .latency
-        .store(model.hop_size * (model.lookahead + 1), Relaxed);
+    shared.latency.store(model.latency(), Relaxed);
 
-    // ndarray 2-D arrays (shape [channels, samples]) — like numpy arrays. Allocated
-    // once and reused.
-    let mut noisy = ndarray::Array2::<f32>::zeros((1, FRAME));
-    let mut enh = ndarray::Array2::<f32>::zeros((1, FRAME));
     let mut frame = [0.0f32; FRAME];
     let mut clean = [0.0f32; FRAME];
     // Warm-up: the first inference sets up internal buffers; do it now, not mid-stream.
-    let _ = model.process(noisy.view(), enh.view_mut());
+    let warm = std::panic::AssertUnwindSafe(|| model.process(&frame, &mut clean));
+    if !matches!(std::panic::catch_unwind(warm), Ok(true)) {
+        let _ = ready.send(Err("the model failed its first run".into()));
+        return;
+    }
+    // Same priority as the denoise worker: from here on this thread is part of the audio
+    // path (loading, up to a second of work, is not). Changes only this thread — no
+    // system setting.
+    // SAFETY: GetCurrentThread returns a pseudo-handle for the calling thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
     let _ = ready.send(Ok(()));
 
     let mut waker: Option<Thread> = None;
@@ -336,11 +404,8 @@ fn model_thread(
             }
         }
         input.pop_slice(&mut frame);
-        for (d, s) in noisy.iter_mut().zip(&frame) {
-            *d = *s;
-        }
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            model.process(noisy.view(), enh.view_mut()).is_ok()
+            model.process(&frame, &mut clean)
         }));
         if !matches!(ok, Ok(true)) {
             // An error or panic leaves the model in an unknown state: stop using it.
@@ -353,9 +418,9 @@ fn model_thread(
             }
             return;
         }
-        for (c, e) in clean.iter_mut().zip(enh.iter()) {
-            *c = if e.is_finite() {
-                e.clamp(-1.0, 1.0)
+        for c in &mut clean {
+            *c = if c.is_finite() {
+                c.clamp(-1.0, 1.0)
             } else {
                 0.0
             };

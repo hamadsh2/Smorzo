@@ -33,6 +33,7 @@ use crate::stats::{self, Stats};
 pub enum EngineKind {
     Rnnoise,
     Dfn,
+    Max,
     Off,
 }
 
@@ -41,6 +42,7 @@ impl EngineKind {
         match s {
             "rnnoise" | "light" => Some(Self::Rnnoise),
             "dfn" | "deepfilternet" | "hq" => Some(Self::Dfn),
+            "max" | "dpdfnet" => Some(Self::Max),
             "off" | "none" => Some(Self::Off),
             _ => None,
         }
@@ -50,6 +52,7 @@ impl EngineKind {
         match self {
             Self::Rnnoise => "rnnoise",
             Self::Dfn => "deepfilternet",
+            Self::Max => "dpdfnet",
             Self::Off => "off",
         }
     }
@@ -58,6 +61,7 @@ impl EngineKind {
         match self {
             Self::Rnnoise => "Light — for gaming",
             Self::Dfn => "High quality — for recording & calls",
+            Self::Max => "Max — for loud rooms and keyboards",
             Self::Off => "Off",
         }
     }
@@ -104,6 +108,8 @@ pub struct Controller {
     clip: Option<Vec<f32>>,
     /// The clip playing right now.
     player: Option<playback::Player>,
+    /// Live listening, and when it started.
+    live: Option<(playback::Player, Instant)>,
     /// When the current streams opened, and how many times exclusive output died soon
     /// after opening. Two quick deaths and exclusive is set aside (with this reason)
     /// until the user toggles the setting, so a misbehaving driver can't cause an
@@ -166,7 +172,13 @@ pub enum Hear {
     /// A clip is ready to play.
     Ready,
     Playing,
+    /// Hearing the cleaned voice live (30 s at most).
+    Live,
 }
+
+/// Live listening ends by itself in its audio callback; if that callback ever stopped
+/// running, this closes it anyway.
+const LIVE_TIMEOUT: Duration = Duration::from_secs(playback::LIVE_SECONDS as u64 + 2);
 
 /// A recording that hasn't filled up this long after starting is given up (e.g. the
 /// mic was unplugged mid-way).
@@ -221,6 +233,7 @@ impl Controller {
             recording: None,
             clip: None,
             player: None,
+            live: None,
             opened_at: None,
             exclusive_strikes: 0,
             exclusive_off: None,
@@ -365,6 +378,7 @@ impl Controller {
             self.echo_tried = None;
             return Ok(());
         }
+        self.end_live(); // a click for one mic is not a click for the next
         self.streams = None; // stops both streams; tick() opens the new pair
         self.lost_reported = false;
         Ok(())
@@ -402,6 +416,7 @@ impl Controller {
                 return Ok(());
             }
         }
+        self.end_live();
         self.streams = None;
         self.lost_reported = false;
         Ok(())
@@ -451,10 +466,15 @@ impl Controller {
         if self.stats.worker_failed.load(Relaxed) {
             self.echo = None; // the headphones loopback stops with the voice streams
             self.app_cap = None; // and so does the app capture
+            self.live = None;
             self.streams = None;
             return Err("the denoise engine stopped unexpectedly".into());
         }
         drain_retired(worker, &mut self.notes);
+        // Rings from "Hear yourself" that came back after it was stopped.
+        if self.recording.is_none() {
+            worker.recorded.try_iter().for_each(drop);
+        }
 
         // Only while streams run: the flags stay set until the device is back, and the
         // loss is reported once.
@@ -478,6 +498,9 @@ impl Controller {
             self.notes.push(format!(
                 "{which} disconnected — stopping streams and waiting for it to come back."
             ));
+            if self.live.take().is_some() {
+                worker.stop_recording();
+            }
             self.streams = None; // drops (stops) both streams
             self.lost_reported = true;
         }
@@ -774,6 +797,7 @@ impl Controller {
             return Err("The microphone isn't running.".into());
         }
         self.player = None;
+        self.live = None;
         if self.recording.take().is_some() {
             worker.stop_recording();
         }
@@ -794,6 +818,9 @@ impl Controller {
         let Some(clip) = self.clip.as_deref() else {
             return Err("Record a clip first.".into());
         };
+        if self.live.is_some() {
+            return Err("Stop listening first.".into());
+        }
         self.player = None;
         let avoid = self.output.as_ref().map(|c| &c.id);
         let dev = playback::resolve(&self.host, avoid)?;
@@ -802,10 +829,44 @@ impl Controller {
         Ok(())
     }
 
-    /// Stop recording or playing at once.
+    /// Hear the cleaned voice live on Windows' default playback device, for
+    /// `playback::LIVE_SECONDS` at most. Stops any recording or playback first. Like
+    /// `play`, never on a virtual cable or Smorzo's own output.
+    pub fn listen(&mut self) -> Result<(), String> {
+        self.stop_hear();
+        let Some(worker) = self.worker.as_ref() else {
+            return Err("the engine is stopped".into());
+        };
+        if self.streams.is_none() {
+            return Err("The microphone isn't running.".into());
+        }
+        if self.params.muted.load(Relaxed) {
+            return Err("Unmute first.".into());
+        }
+        let avoid = self.output.as_ref().map(|c| &c.id);
+        let dev = playback::resolve(&self.host, avoid)?;
+        let (prod, cons) = HeapRb::<f32>::new(playback::LIVE_RING).split();
+        let player = devices::no_panic("starting playback", || playback::listen(&dev, cons))?;
+        worker.listen(prod)?;
+        self.live = Some((player, Instant::now()));
+        Ok(())
+    }
+
+    /// End live listening, if it is on. Everything that closes the streams calls this, so
+    /// it never carries on over new ones without a new click.
+    fn end_live(&mut self) {
+        if self.live.take().is_some()
+            && let Some(w) = self.worker.as_ref()
+        {
+            w.stop_recording();
+        }
+    }
+
+    /// Stop recording, playing or listening at once.
     pub fn stop_hear(&mut self) {
         self.player = None;
-        if self.recording.take().is_some()
+        let live = self.live.take().is_some();
+        if (self.recording.take().is_some() || live)
             && let Some(w) = self.worker.as_ref()
         {
             w.stop_recording();
@@ -845,10 +906,30 @@ impl Controller {
         if self.player.as_ref().is_some_and(|p| p.is_done()) {
             self.player = None; // closes the stream
         }
+        if let Some((p, started)) = &self.live {
+            let howled = p.howled();
+            // Muted, there is nothing to hear; without the mic, neither.
+            let over = p.is_done()
+                || howled
+                || started.elapsed() > LIVE_TIMEOUT
+                || self.params.muted.load(Relaxed)
+                || self.streams.is_none();
+            if over {
+                self.stop_hear();
+            }
+            if howled {
+                self.notes.push(
+                    "Listening stopped: your mic picks up its own sound. Use headphones."
+                        .to_string(),
+                );
+            }
+        }
     }
 
     pub fn hear(&self) -> Hear {
-        if self.recording.is_some() {
+        if self.live.is_some() {
+            Hear::Live
+        } else if self.recording.is_some() {
             Hear::Recording
         } else if self.player.is_some() {
             Hear::Playing
@@ -859,8 +940,11 @@ impl Controller {
         }
     }
 
-    /// 0..=1 through the recording.
-    pub fn record_progress(&self) -> f32 {
+    /// 0..=1 through the recording, or through the time for live listening.
+    pub fn hear_progress(&self) -> f32 {
+        if let Some((_, started)) = &self.live {
+            return (started.elapsed().as_secs_f32() / playback::LIVE_SECONDS as f32).min(1.0);
+        }
         self.recording
             .as_ref()
             .map_or(0.0, |(c, _)| c.occupied_len() as f32 / CLIP_SAMPLES as f32)
@@ -873,6 +957,7 @@ impl Controller {
 impl Drop for Controller {
     fn drop(&mut self) {
         self.player = None;
+        self.live = None;
         self.recording = None;
         self.echo = None;
         self.app_cap = None;
@@ -883,7 +968,7 @@ impl Drop for Controller {
     }
 }
 
-/// Build an engine. DeepFilterNet is loaded only here, i.e. only when selected
+/// Build an engine. The neural models are loaded only here, i.e. only when selected
 /// ("lazy loading").
 fn make_engine(
     kind: EngineKind,
@@ -903,6 +988,16 @@ fn make_engine(
             ));
             Box::new(d)
         }
+        EngineKind::Max => {
+            let t0 = Instant::now();
+            let d = dfn::DeepFilter::start_max()?;
+            notes.push(format!(
+                "DPDFNet ready in {:.0} ms (adds {:.0} ms latency)",
+                t0.elapsed().as_secs_f64() * 1e3,
+                d.latency() as f64 / 48.0
+            ));
+            Box::new(d)
+        }
     };
     Ok(EngineSlot::new(den))
 }
@@ -913,10 +1008,15 @@ fn drain_retired(worker: &engine::Worker, notes: &mut Vec<String>) {
     while let Ok(old) = worker.retired.try_recv() {
         let name = old.name();
         drop(old);
-        if name == "deepfilternet" {
+        let title = match name {
+            "deepfilternet" => Some("DeepFilterNet"),
+            "dpdfnet" => Some("DPDFNet"),
+            _ => None,
+        };
+        if let Some(title) = title {
             let (_, private) = stats::process_memory().unwrap_or((0, 0));
             notes.push(format!(
-                "DeepFilterNet unloaded (private memory now {:.1} MB)",
+                "{title} unloaded (private memory now {:.1} MB)",
                 private as f64 / 1_048_576.0
             ));
         }

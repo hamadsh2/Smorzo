@@ -148,7 +148,9 @@ pub enum Command {
     Record,
     /// Play that clip once on the Windows default playback device.
     Play,
-    /// Stop recording or playing.
+    /// Hear the cleaned voice live there, for 30 s at most.
+    Listen,
+    /// Stop recording, playing or listening.
     StopHear,
     /// Stop and drop the clip (the window was hidden).
     ForgetClip,
@@ -352,8 +354,11 @@ fn control_loop(
             pending = change(&mut ctl, want, status);
         }
 
-        let busy_hear = matches!(ctl.hear(), Hear::Recording | Hear::Playing);
-        if busy_hear {
+        let busy_hear = matches!(ctl.hear(), Hear::Recording | Hear::Playing | Hear::Live);
+        // Also when it ended by itself (the streams were closed): the window must not
+        // go on saying you hear yourself.
+        let shown = status.lock().map(|s| s.hear).unwrap_or_default();
+        if busy_hear || shown != ctl.hear() {
             ctl.poll_hear();
             publish_hear(&mut ctl, status, None);
         }
@@ -386,6 +391,10 @@ fn control_loop(
             }
             Ok(Command::Play) => {
                 let r = ctl.play();
+                publish_hear(&mut ctl, status, Some(r));
+            }
+            Ok(Command::Listen) => {
+                let r = ctl.listen();
                 publish_hear(&mut ctl, status, Some(r));
             }
             Ok(Command::StopHear) => {
@@ -467,8 +476,8 @@ fn publish_hear(ctl: &mut Controller, status: &Mutex<Status>, result: Option<Res
     let note = ctl
         .take_notes()
         .into_iter()
-        .rfind(|n| n.starts_with("Recording stopped"));
-    let (hear, progress) = (ctl.hear(), ctl.record_progress());
+        .rfind(|n| n.starts_with("Recording stopped") || n.starts_with("Listening stopped"));
+    let (hear, progress) = (ctl.hear(), ctl.hear_progress());
     set(status, |s| {
         s.hear = hear;
         s.hear_progress = progress;

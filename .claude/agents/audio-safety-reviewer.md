@@ -20,13 +20,19 @@ break their system audio.
 ## The rules (from CLAUDE.md — strict)
 - The app touches exactly two devices: the selected input mic and the selected output
   (VB-Cable "CABLE Input").
-- Never open a *live* stream on headphones, speakers, or a DAC. No live monitoring.
+- Never open a *live* stream on headphones, speakers, or a DAC. No live monitoring,
+  except the live-listening exception below.
 - One exception (user-approved 2026-11-13), "Hear yourself" clip playback: a short clip
   of the cleaned voice recorded into memory may be played once, only on the user's
   click, on the Windows default playback device resolved to its endpoint ID at that
   moment (then opened by that ID), shared mode, stream closed when the clip ends. Never
   while recording, never automatic or looping, never to a VB-Audio / Voicemeeter /
   CABLE device or to Smorzo's selected output, never written to disk.
+- Exception (user-approved 2026-12-22), "Hear live": the cleaned voice (never the mixed-in
+  app) live on that same default playback device under the same limits, only on a click,
+  30 s at most (counted in the audio callback). Ends on Stop, mute, window hidden, mic
+  lost, or a feedback howl. The window must say that screen-share viewers hear it too.
+  Never automatic, never remembered, never together with recording or clip playback.
 - Second exception (user-approved 2026-11-14), "Echo removal" reference: a read-only
   WASAPI **loopback capture** (cpal `build_input_stream` on an output device) of the
   headphones device the user explicitly picked for echo removal, matched by endpoint ID,
