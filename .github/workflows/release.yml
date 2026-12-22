@@ -93,7 +93,7 @@ jobs:
           $v = "${{ steps.version.outputs.version }}"
           New-Item -ItemType Directory -Force dist | Out-Null
           # Sotto v0.4.0 (Smorzo's old name) updates by taking sotto.exe out of the zip,
-          # so the 0.5.x zips hold the same program under both names.
+          # so the zips hold the same program under both names.
           $stage = Join-Path $env:RUNNER_TEMP "zip"
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item target\release\smorzo.exe (Join-Path $stage "smorzo.exe")
@@ -194,7 +194,7 @@ jobs:
             echo
             cat changes.md
             echo
-            echo "Smorzo never streams live to your headphones or speakers (Hear yourself plays a short clip once, only when you click Play), and never changes Windows audio settings."
+            echo "Smorzo plays your voice to your headphones only when you click Play or Hear live (30 seconds at most), and never changes Windows audio settings."
             echo
             echo "Official builds are published only on this repository's Releases page."
             echo

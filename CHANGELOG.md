@@ -2,7 +2,25 @@
 
 All notable changes to Smorzo (called Sotto until v0.5.0). Versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-22
+
+### Added
+- **Max**, a third noise-removal engine for loud rooms (DPDFNet-2 by Ceva, Apache-2.0).
+  It removes clearly more than High quality in our tests, typing included, for about the
+  same CPU and about 20 ms more delay. Loaded only while selected.
+- **Hear live:** hear your cleaned voice in your headphones while you talk, for up to 30
+  seconds. It stops by itself, and when you mute or close the window. People watching your
+  screen share hear it too, and the window says so. The 5-second recording is still there.
+
+### Changed
+- **New window.** A live wave shows your mic with what others hear on top, with Mute,
+  Hear live and Record right under it; the engines are tiles that say what each is for; Settings
+  has three tabs (Devices, Voice, General); themes are picked from small previews.
+- **Smorzo's own title bar**, in the theme's colors.
+- **Echo removal keeps your whole voice.** It turned you down while someone talked in your
+  headphones, most of all with headphones that hardly leak, and it cut the highest tones.
+- **Lighter:** the audio code is built for speed, and the denoiser rests while you're
+  muted.
 
 ## [0.5.0] - 2026-11-16
 

@@ -13,7 +13,7 @@ so Discord, games and calls hear only you. Small, CPU-only, quiet while you play
 
 <br>
 
-<img src="assets/readme/smorzo-window.png" width="400" alt="The Smorzo window in the Warm stone theme: noise removal set to Light, strength 100%, level meters showing a voice, Hear yourself, headphone echo removal, App through mic mixing an app picked from its icon, mute with its shortcut, and live CPU, latency and memory at the bottom">
+<img src="assets/readme/smorzo-window.png" width="400" alt="The Smorzo window in the Warm stone theme: a live wave where room noise shows in grey and nothing of it is sent on, the buttons Mute, Hear live and Record 5 s, noise removal set to Max among Light, High quality and Off, strength 100%, App through mic, headphone echo removal, and live CPU, delay and memory at the bottom">
 
 <sub>Smorzo was called <b>Sotto</b> until v0.5.0. Same app, same settings, <a href="#coming-from-sotto">new name</a>.</sub>
 
@@ -67,9 +67,9 @@ delete that folder to remove them too.
 
 | | |
 |---|---|
-| **Two engines** | *Light* (RNNoise) for gaming, *High quality* (DeepFilterNet) for recording and calls, or *Off* to compare. A strength slider mixes your original voice back in. |
+| **Three engines** | *Light* (RNNoise) for gaming, *High quality* (DeepFilterNet) for calls and recording, *Max* (DPDFNet-2) for loud rooms and keyboards, or *Off* to compare. A strength slider mixes your original voice back in. |
 | **Voice chain** | Low-cut filter, voice EQ (Natural, Warm, Clear, Broadcast or your own), noise gate, auto gain and a limiter. Each part can be turned off. |
-| **Hear yourself** | Record 5 seconds and play them back once, to hear exactly what others hear. |
+| **Hear yourself** | Listen to your cleaned voice live for up to 30 seconds, or record 5 seconds and play them back once. |
 | **Headphone echo removal** | For open-back headphones: removes the game or music that leaks from your headphones into your mic. |
 | **Music through your mic** | Mix one app's sound into your voice, so friends hear your music with you. [More below](#music-through-your-mic). |
 | **Hidden from screen shares** | Your voice isn't sent twice when you share your whole screen in Discord. |
@@ -78,7 +78,7 @@ delete that folder to remove them too.
 
 ### Four themes
 
-Pick the window's colors in *Settings → Appearance*. **Warm stone** is the default.
+Pick the window's colors in *Settings → General*. **Warm stone** is the default.
 
 <img src="assets/readme/themes.png" width="100%" alt="The Smorzo window in its four themes, side by side: Warm stone (warm grey with sage), Midnight (blue-black with teal), Ink (warm black with amber) and Paper (light, with deep sage)">
 
@@ -111,11 +111,13 @@ For the best result in Discord:
 
 Smorzo carries your voice through exactly **two** devices: the microphone you choose and VB-Cable's **CABLE Input**.
 
-- It **never streams live to your headphones, speakers or DAC**, so your voice is never doubled
-  in a screen share or recording. The one exception is **Hear yourself**: when you click Play,
-  it plays a 5-second clip of your cleaned voice you just recorded, once, on your default
-  playback device, then closes it. The clip stays in memory and is never sent to a virtual
-  cable, Voicemeeter or Smorzo's own output.
+- It **plays nothing to your headphones, speakers or DAC on its own**, so your voice isn't
+  doubled in a screen share or recording. The one exception is checking how you sound, only
+  when you click. **Hear live** plays your cleaned voice as you talk and stops by itself after
+  30 seconds, or when you mute or close the window. **Record 5 s** plays a short clip back
+  once. Both use your default playback device, and people watching your screen share hear
+  them too. Nothing is saved to disk, and nothing goes to a virtual cable, Voicemeeter or
+  Smorzo's own output that way.
 - **Remove headphone echo** (off by default, for open-back headphones): Smorzo *listens* to
   the headphones you pick, read-only, to know what they're playing and subtract the part
   that leaks into your mic. It never plays anything to them, never changes their settings,
@@ -142,14 +144,14 @@ and leaves the change to you.
 
 Measured on an Intel Core i5-14400F, Windows 11, with the window in the tray:
 
-| | Light | High quality |
-|---|:---:|:---:|
-| CPU (whole machine) | ~0.1 % | ~0.8–0.9 % |
-| Time per 10 ms of audio (median / p99) | 0.08 / 0.31 ms | 1.2 / 1.9 ms |
-| Memory (whole app) | ~15 MB | ~28 MB |
-| GPU | 0 % | 0 % |
+| | Light | High quality | Max |
+|---|:---:|:---:|:---:|
+| CPU (whole machine) | ~0.1 % | ~0.8 % | ~0.7 % |
+| Time per 10 ms of audio (median / p99) | 0.09 / 0.20 ms | 0.93 / 1.2 ms | 1.1 / 1.4 ms |
+| Memory (whole app, private working set) | ~15 MB | ~28 MB | ~27 MB |
+| GPU | 0 % | 0 % | 0 % |
 
-The window shows Smorzo's own live CPU, latency and memory at the bottom.
+The window shows Smorzo's own live CPU, delay and memory at the bottom.
 
 ## Coming from Sotto
 
@@ -175,7 +177,7 @@ source by [GitHub Actions](.github/workflows/release.yml).
 Each release lists the SHA-256 of every file and includes `SHA256SUMS.txt`. In PowerShell:
 
 ```powershell
-Get-FileHash .\Smorzo-0.5.0-setup.exe -Algorithm SHA256
+Get-FileHash .\Smorzo-0.6.0-setup.exe -Algorithm SHA256
 ```
 
 The hash must match the one on the release page.
@@ -216,6 +218,7 @@ Smorzo is free software under the [GNU General Public License v3.0 only](LICENSE
 It builds on [RNNoise](https://github.com/xiph/rnnoise) (via
 [nnnoiseless](https://github.com/jneem/nnnoiseless)),
 [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet),
+[DPDFNet](https://github.com/ceva-ip/DPDFNet) by Ceva,
 [cpal](https://github.com/RustAudio/cpal), [GPUI](https://www.gpui.rs/),
 [sonora](https://crates.io/crates/sonora) (WebRTC echo cancellation),
 the [Inter](https://rsms.me/inter/) font and [Lucide](https://lucide.dev) icons.
